@@ -18,6 +18,7 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
         "أهلاً بك! بوت إنتاج فيديوهات الكرتون جاهز.\n\n"
         "/video <فكرة القصة> — توليد حلقة كرتون طويلة\n"
+        "/pause — إيقاف مؤقت، /resume — استئناف\n"
         "/stop — إيقاف الفيديو الجاري\n"
         "/status — حالة السيرفر\n"
         "/compress — ضغط أي فيديو أكبر من 20MB على السيرفر\n"
