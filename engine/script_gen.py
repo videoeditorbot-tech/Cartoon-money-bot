@@ -26,8 +26,8 @@ def _normalize_model(name: str) -> str:
     return re.sub(r"[^a-z0-9._-]", "", n)
 
 
-DEFAULT_MODEL = "gemini-3.5-flash-lite"
-DEFAULT_FALLBACKS = "gemini-flash-lite-latest,gemini-flash-latest"
+DEFAULT_MODEL = "gemini-3.8-flash"
+DEFAULT_FALLBACKS = "gemini-3.6-flash,gemini-3.5-flash-lite"  # بدون أسماء -latest (بترجع 404 على بعض الإصدارات)
 
 
 def model_chain() -> list[str]:
@@ -45,6 +45,33 @@ def model_chain() -> list[str]:
 def pick_model(attempt: int) -> str:
     chain = model_chain()
     return chain[min(attempt // 2, len(chain) - 1)]  # محاولتين على كل موديل
+
+
+_BAD_MODEL_PARTS = ("image", "tts", "audio", "live", "embedding", "vision", "robotics", "computer", "native",
+                    "dialog", "aqa", "imagen", "veo", "-latest", "learnlm", "exp", "customtools", "gemma", "-pro")
+
+
+def discover_models() -> list[str]:
+    """يسأل Google عن الموديلات المتاحة فعلاً على المفتاح (generateContent) ويرتّبها: مستقر قبل preview، flash قبل lite، الأحدث أولاً."""
+    api_key = os.environ.get("GEMINI_API_KEY")
+    if not api_key:
+        return []
+    client = genai.Client(api_key=api_key)
+    names: list[str] = []
+    for m in client.models.list():
+        name = (getattr(m, "name", "") or "").replace("models/", "")
+        actions = getattr(m, "supported_actions", None) or getattr(m, "supported_generation_methods", None) or []
+        if actions and "generateContent" not in actions:
+            continue
+        if not re.match(r"^gemini-\d", name) or any(b in name for b in _BAD_MODEL_PARTS):
+            continue
+        names.append(name)
+
+    def key(n: str):
+        ver = re.match(r"gemini-(\d+(?:\.\d+)?)", n)
+        return ("preview" in n, "lite" in n, -(float(ver.group(1)) if ver else 0), n)
+
+    return sorted(set(names), key=key)
 
 
 def classify_gemini_error(e: Exception) -> tuple[str, str]:
