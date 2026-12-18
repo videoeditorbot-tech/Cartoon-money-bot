@@ -5,3 +5,4 @@ edge-tts
 arabic-reshaper
 python-bidi
 arabic-reshaper
+python-bidi
