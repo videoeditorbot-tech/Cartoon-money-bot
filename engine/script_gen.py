@@ -368,15 +368,75 @@ def diversify_backgrounds(scenes: list[dict], available_bgs: set[str]) -> None:
         run_bg = bg
 
 
-def fill_cast(scenes: list[dict]) -> None:
+_ROLE_KEYWORDS: list[tuple[re.Pattern, list[str]]] = [
+    (re.compile(r"الدكتور|دكتور|الطبيب|طبيب|الطبيبة|الدكتورة"), ["doctor"]),
+    (re.compile(r"الممرض|ممرضة|الممرضة"), ["nurse"]),
+    (re.compile(r"أمه|امه|أمي|امي|والدته|الأم\b|الام\b|ماما"), ["mother"]),
+    (re.compile(r"أبوه|ابوه|أبيه|والده|الأب\b|الاب\b|بابا"), ["father"]),
+    (re.compile(r"صديقه|صاحبه|صديقي|صاحبي|الصديق|صديق|الصاحب"), ["friend"]),
+    (re.compile(r"مديره|المدير|رئيسه|مدير"), ["boss"]),
+    (re.compile(r"زوجته|الزوجة|مراته|زوجتي"), ["wife"]),
+    (re.compile(r"جاره|الجار|جارته|جاري"), ["neighbor"]),
+    (re.compile(r"الشرطي|الضابط|ضابط|الشرطة"), ["police"]),
+    (re.compile(r"المعلم|المدرس|الأستاذ|معلمه|المعلمة"), ["teacher"]),
+    (re.compile(r"الغريب|رجل غامض|الرجل|الغامض|شخص غريب|رجل\b"), ["stranger"]),
+    (re.compile(r"ابنه|ابنته|الطفل|الطفلة|ابني"), ["child"]),
+    (re.compile(r"الناس|الجميع|الحشد|الزباين|الموظفين|الزملاء|المارة|كل واحد"), ["passerby_1", "passerby_2"]),
+]
+_SPOTS = ["left", "center", "right"]
+_ALONE_RE = re.compile(r"لوحده|لوحدها|وحيد|وحيدا|وحيدًا|لحاله|بمفرده|بمفردها")  # مشهد عزلة: ما نضيفش حد
+
+
+def _free_spots(chars: list[dict]) -> list[str]:
+    taken = {c.get("position") for c in chars}
+    return [p for p in _SPOTS if p not in taken]
+
+
+def _is_moving(chars: list[dict]) -> bool:
+    return any(c.get("action") == "walk" or c.get("position") == "left_to_center" for c in chars)
+
+
+def cast_from_narration(scenes: list[dict], outline: dict | None = None) -> None:
     """
-    لو شخصية واحدة ظاهرة 3 مشاهد ورا بعض، نضيف شخصية تانية ظهرت في آخر 8 مشاهد (فالسياق مناسب)
-    واقفة بتتفاعل في مكان فاضي، عشان الحلقة ما تبقاش بطل لوحده. الحد الأقصى 3 شخصيات في المشهد.
-    FILL_CAST=false لإيقافها.
+    لو التعليق بيذكر شخص (الدكتور، أمه، صاحبه، الغريب، الناس...) وهو مش ظاهر في المشهد، نضيفه جنب الباقي.
+    CAST_FROM_NARRATION=false لإيقافها. الحد الأقصى 3 شخصيات في المشهد.
+    """
+    if os.environ.get("CAST_FROM_NARRATION", "true").strip().lower() in ("0", "false", "off", "no"):
+        return
+    outline_names = {(c.get("name") or "").lower(): c.get("name") for c in (outline or {}).get("characters", []) if c.get("name")}
+    for sc in scenes:
+        chars = sc.get("characters") or []
+        if not chars or len(chars) >= 3 or _is_moving(chars):
+            continue
+        text = f"{sc.get('narration', '')} {sc.get('on_screen_text', '')}"
+        present = {c.get("name") for c in chars}
+        for rx, names in _ROLE_KEYWORDS:
+            if not rx.search(text):
+                continue
+            for nm in names:
+                nm = outline_names.get(nm, nm)
+                spots = _free_spots(chars)
+                if nm in present or not spots or len(chars) >= 3:
+                    continue
+                lead = chars[0]
+                chars.append({"name": nm, "position": next((p for p in spots if p != "center"), spots[0]),
+                              "action": "idle",
+                              "emotion": "shock" if lead.get("emotion") in ("shock", "angry") else "neutral",
+                              "talking": False, "head_number": ""})
+                present.add(nm)
+            if len(chars) >= 3:
+                break
+        sc["characters"] = chars
+
+
+def fill_cast(scenes: list[dict], outline: dict | None = None) -> None:
+    """
+    لو شخصية واحدة ظاهرة مشهدين ورا بعض، نضيف شخصية تانية (اللي ظهرت قريب، ثم من طاقم الخطة) واقفة بتتفاعل
+    في مكان فاضي، عشان الحلقة ما تبقاش شخص واحد. الحد الأقصى 3 شخصيات في المشهد. FILL_CAST=false لإيقافها.
     """
     if os.environ.get("FILL_CAST", "true").strip().lower() in ("0", "false", "off", "no"):
         return
-    spots = ["left", "center", "right"]
+    cast = [c.get("name") for c in (outline or {}).get("characters", []) if c.get("name")]
     solo_run = 0
     for i, sc in enumerate(scenes):
         chars = sc.get("characters") or []
@@ -384,29 +444,27 @@ def fill_cast(scenes: list[dict]) -> None:
             solo_run = 0
             continue
         solo_run = solo_run + 1 if len(chars) == 1 else 0
-        if len(chars) != 1 or solo_run < 3:
+        if len(chars) != 1 or solo_run < 2 or _is_moving(chars) or _ALONE_RE.search(sc.get("narration", "")):
             continue
         here = chars[0].get("name")
-        recent: list[str] = []
+        pool: list[str] = []
         for prev in reversed(scenes[max(0, i - 8):i]):
             for c in prev.get("characters") or []:
                 n = c.get("name")
-                if n and n != here and n not in recent:
-                    recent.append(n)
-        if not recent:
+                if n and n != here and n not in pool:
+                    pool.append(n)
+        pool += [n for n in cast if n != here and n not in pool]
+        spots = _free_spots(chars)
+        if not pool or not spots:
             continue
-        taken = {chars[0].get("position")}
-        free = next((p for p in spots if p not in taken and p != "left_to_center"), None)
-        if free is None or chars[0].get("action") == "walk":
-            continue
-        chars.append({"name": recent[0], "position": free, "action": "idle",
+        chars.append({"name": pool[0], "position": spots[0], "action": "idle",
                       "emotion": "shock" if chars[0].get("emotion") in ("talk", "angry") else "neutral",
                       "talking": False, "head_number": ""})
         sc["characters"] = chars
         solo_run = 0
 
 
-def finalize_scenes(scenes: list[dict], assets_dir: str | None = None) -> list[dict]:
+def finalize_scenes(scenes: list[dict], assets_dir: str | None = None, outline: dict | None = None) -> list[dict]:
     """نقطة دخول واحدة: تنضيف نهائي لكل مشاهد الحلقة (آمن لو اتنادى أكتر من مرة)."""
     assets_dir = assets_dir or os.environ.get("ASSETS_DIR", "assets")
     avail = scan_assets(assets_dir)
@@ -414,7 +472,8 @@ def finalize_scenes(scenes: list[dict], assets_dir: str | None = None) -> list[d
         sc["on_screen_text"] = _clean_caption(sc.get("on_screen_text", ""))
     fix_scene_consistency(scenes, set(avail["backgrounds"]), set(avail["sfx"]), len(avail["characters"]))
     diversify_backgrounds(scenes, set(avail["backgrounds"]))
-    fill_cast(scenes)
+    cast_from_narration(scenes, outline)
+    fill_cast(scenes, outline)
     diversify_scenes(scenes)
     normalize_countdowns(scenes)
     return scenes
@@ -590,7 +649,7 @@ def generate_story_part(
    - position: {ALLOWED_POSITIONS}
 9. الخلفية (background): اختر من قائمة الخلفيات المتاحة فقط (نفس الاسم بالظبط) الأنسب لمكان وأحداث المشهد. لو الأحداث مستمرة في نفس المكان استخدم نفس الخلفية بشكل طبيعي (ما تغيّرهاش عشوائياً)، وغيّرها فقط لما يتغيّر مكان الحدث. لما تختار مكان جديد، فضّل الخلفيات اللي لسه ما اتستخدمتش وقلّل من الأكثر استخداماً.
 10. `on_screen_text` نص قصير جداً (كلمتين إلى 6) أو فارغ "". لازم يوصف حاجة تظهر فعلاً بالأصول المتاحة. لا تذكر أقنعة/وحوش/حشود ما عندنا لها أصل. ممنوع كتابة أوقات أو عدّاد أو "الوقت ينفد" في on_screen_text.
-11. الشخصيات (`characters`): أسماء إنجليزية snake_case ثابتة طوال القصة. نوّع الطاقم: أغلب المشاهد (على الأقل ثلثين الحلقة) فيها شخصيتين أو تلاتة (الحد الأقصى 3)، خصوصاً الحوار والمواجهات ولقطات رد الفعل (شخصية بتتكلم وشخصية بتتفاعل). البطل ما يظهرش لوحده أكتر من مشهدين ورا بعض إلا لو القصة بتتطلب عزلة. استخدم شخصيات الخطة وشخصيات الحلقة السابقة، ولو لازم شخصية جديدة اخترع اسم واضح (mother, boss, doctor...) والبوت بيرسمها. وزّع الظهور: فضّل الشخصيات الأقل ظهوراً لحد دلوقتي.
+11. الشخصيات (`characters`): أسماء إنجليزية snake_case ثابتة طوال القصة. نوّع الطاقم: أغلب المشاهد (على الأقل ثلثين الحلقة) فيها شخصيتين أو تلاتة (الحد الأقصى 3)، خصوصاً الحوار والمواجهات ولقطات رد الفعل (شخصية بتتكلم وشخصية بتتفاعل). البطل ما يظهرش لوحده أكتر من مشهدين ورا بعض إلا لو القصة بتتطلب عزلة. قبل ما تكتب characters لأي مشهد اسأل نفسك: مين اتذكر في التعليق أو بيتكلم أو بيتفاعل أو موجود في المكان؟ كل واحد منهم لازم يتكتب في characters (حتى لو بيسمع أو بيتفرج بس)، وكل مشهد فيه حوار أو مواجهة أو تجمع لازم يكون فيه شخصيتين على الأقل؛ ومشاهد الحشود/الناس: 3 شخصيات. استخدم شخصيات الخطة وشخصيات الحلقة السابقة، ولو لازم شخصية جديدة اخترع اسم واضح (mother, boss, doctor...) والبوت بيرسمها. وزّع الظهور: فضّل الشخصيات الأقل ظهوراً لحد دلوقتي.
 12. `sfx`: اختر من قائمة المؤثرات المتاحة فقط أو اتركه "" لو مفيش مناسب. `duration_hint` بالثواني من 4 إلى 10.
 13. ممنوع كلمة "يتبع" أو "نهاية الجزء" أو أي علامة استكمال في أي حقل. الفيديو قطعة واحدة متصلة.
 14. {_dialect_rule()}
