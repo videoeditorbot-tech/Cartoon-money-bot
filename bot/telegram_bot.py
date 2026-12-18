@@ -66,7 +66,7 @@ async def video_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         total_parts=int(os.environ.get("TOTAL_PARTS", "4")),
         scenes_per_part=int(os.environ.get("SCENES_PER_PART", "22")),
         work_dir="temp",
-        voice=os.environ.get("TTS_VOICE", "ar-EG-SalmaNeural"),
+        voice=os.environ.get("TTS_VOICE", "ar-EG-ShakirNeural"),
         archive_scenes_to_vault=os.environ.get("ARCHIVE_SCENES", "false").lower() == "true",
     )
 
