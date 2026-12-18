@@ -196,10 +196,26 @@ def _get_font(assets_dir: str, size: int):
         return ImageFont.load_default()
 
 
+_RESHAPER = None
+
+
+def _get_reshaper():
+    """خط Cairo ما فيهوش الأشكال المنفصلة (isolated) في نطاق FExx، فبنخلّي المكتبة تستخدم الحرف الأصلي بدلها."""
+    global _RESHAPER
+    if _RESHAPER is None:
+        try:
+            _RESHAPER = arabic_reshaper.ArabicReshaper(
+                configuration={"use_unshaped_instead_of_isolated": True, "delete_harakat": True}
+            )
+        except Exception:  # noqa: BLE001  نسخة قديمة من المكتبة
+            _RESHAPER = arabic_reshaper
+    return _RESHAPER
+
+
 def _shape(text: str) -> str:
     """تشكيل الحروف العربية (وصل الحروف) + ترتيب الاتجاه RTL للعرض."""
     if _HAS_ARABIC:
-        return get_display(arabic_reshaper.reshape(text))
+        return get_display(_get_reshaper().reshape(text))
     return text
 
 
