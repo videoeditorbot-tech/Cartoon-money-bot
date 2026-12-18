@@ -360,9 +360,9 @@ def render_scene(
             bg_x = int(walk_p * max_dx * 0.6) if has_walk else max_dx // 2
             canvas = bg.crop((bg_x, bg_y, bg_x + w, bg_y + h))
 
-            if countdown:  # عدّاد حقيقي بينزل مع الوقت (الخلفية نفسها من غير رقم)
+            if countdown:  # عدّاد حقيقي (بيزيد أو بينزل حسب from/to) (الخلفية نفسها من غير رقم)
                 secs = int(round(countdown["from"] + (countdown["to"] - countdown["from"]) * progress))
-                ov, pos = _countdown_overlay(_fmt_mmss(secs), secs <= 60, w, h, assets_dir)
+                ov, pos = _countdown_overlay(_fmt_mmss(secs), countdown["to"] < countdown["from"] and secs <= 60, w, h, assets_dir)
                 canvas.paste(ov, pos, ov)
 
             for ch in characters:
