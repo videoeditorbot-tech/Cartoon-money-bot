@@ -214,7 +214,7 @@ async def cmd_delasset(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ============================================================ تسجيل في البوت
 def register(app, jobs: JobManager):
     app.add_handler(CallbackQueryHandler(jobs.on_stop_button, pattern="^stop_job$"))
-    app.add_handler(CommandHandler("stop", jobs.on_stop_command))
+    app.add_handler(CommandHandler(["stop", "cancel"], jobs.on_stop_command))
     app.add_handler(CommandHandler("assets", cmd_assets))
     app.add_handler(CommandHandler("delasset", cmd_delasset))
     app.add_handler(
