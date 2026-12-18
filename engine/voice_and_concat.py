@@ -29,7 +29,7 @@ def _run_async(coro) -> None:
 def generate_narration(
     text: str,
     output_mp3: str,
-    voice: str = "ar-EG-SalmaNeural",
+    voice: str = "ar-EG-ShakirNeural",
     rate: str = "+5%",
     retries: int = 3,
 ) -> str:
