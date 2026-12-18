@@ -5,13 +5,15 @@ import os
 import shutil
 import subprocess
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import threading
 from pathlib import Path
 from typing import Callable, Awaitable
 
 from engine.assets_manager import ensure_scene_assets
-from engine.script_gen import finalize_scenes, generate_story_part, model_chain, classify_gemini_error
+from engine.script_gen import (finalize_scenes, generate_outline, generate_story_part, model_chain,
+                               classify_gemini_error)
 from engine.voice_and_concat import generate_narration, concat_scene_videos, split_for_telegram
 from engine.renderer import render_scene
 from engine.compress import compress_video, LIMIT_MB
@@ -158,7 +160,37 @@ async def run_cartoon_episode_pipeline(
         except Exception as e:  # noqa: BLE001  فشل الضغط ما يوقفش الإنتاج (التقسيم هيشتغل بعده)
             await notify(f"⚠️ تعذّر ضغط الفيديو: {str(e)[:120]}")
 
+    async def gemini_retry(label: str, func, **kwargs):
+        """يشغّل دالة Gemini مع تبديل الموديلات عند 503/429 وانتظار تصاعدي بعد كل لفة كاملة."""
+        chain, midx, fails, cycles, last_err = model_chain(), 0, 0, 0, None
+        for attempt in range(9):
+            try:
+                return await run_blocking(func, model_name=chain[midx], **kwargs)
+            except Exception as e:  # noqa: BLE001
+                last_err = e
+                kind, why = classify_gemini_error(e)
+                if kind == "fatal" or attempt == 8:
+                    break
+                fails += 1
+                if kind in ("model", "backoff") or fails >= 2:
+                    midx = (midx + 1) % len(chain)
+                    fails = 0
+                if kind == "model":
+                    wait = 1
+                elif kind == "quick":
+                    wait = 3
+                elif midx != 0:
+                    wait = 3
+                else:
+                    wait = min(10 * 2 ** cycles, 60)
+                    cycles += 1
+                await notify(f"⏳ تعذّر {label}: {why}\nإعادة المحاولة بعد {wait}ث ({attempt + 2}/9) — الموديل: {chain[midx]}")
+                await asyncio.sleep(wait)
+        raise RuntimeError(f"فشل {label}: {last_err}")
+
     all_scenes: list[dict] = []
+    outline: dict | None = None
+    previous_tail: list[str] = []
     story_title = f"قصة: {topic[:50]}"
     previous_summary = ""
     part_summaries: list[str] = []
@@ -166,6 +198,26 @@ async def run_cartoon_episode_pipeline(
     tasks: list[asyncio.Task] = []
 
     try:
+        # ---------- 0. خطة القصة كاملة (بداية/عقدة/مفاجأة/نهاية) عشان الأجزاء تكمّل بعض ومفيش تكرار ----------
+        outline_file = episode_dir / "outline.json"
+        if resume and outline_file.exists():
+            try:
+                outline = json.loads(outline_file.read_text(encoding="utf-8"))
+            except Exception:  # noqa: BLE001
+                outline = None
+        if outline is None:
+            await notify("🧠 جاري كتابة خطة القصة (البداية والعقدة والمفاجأة والنهاية)...")
+            try:
+                outline = await gemini_retry(
+                    "كتابة خطة القصة", generate_outline,
+                    topic=topic, total_parts=total_parts, scenes_per_part=scenes_per_part, assets_dir=assets_dir)
+                _atomic_write(outline_file, json.dumps(outline, ensure_ascii=False))
+            except Exception as e:  # noqa: BLE001  لو الخطة فشلت نكمّل من غيرها بدل ما نوقف الحلقة
+                outline = None
+                await notify(f"⚠️ تعذّرت كتابة الخطة ({str(e)[:100]}) — هكمّل بدونها.")
+        if outline and outline.get("title"):
+            story_title = outline["title"]
+
         # ---------- 1. السيناريو (متسلسل لأن كل جزء يعتمد على ملخص اللي قبله) ----------
         for part_num in range(1, total_parts + 1):
             await checkpoint()
@@ -179,48 +231,22 @@ async def run_cartoon_episode_pipeline(
                     part_data = None
             if part_data is None:
                 await notify(f"✍️ جاري توليد سيناريو الجزء {part_num} من {total_parts}...")
-            chain, midx, fails, cycles = model_chain(), 0, 0, 0
-            for attempt in range(9 if part_data is None else 0):  # إعادة محاولة لأخطاء Gemini المؤقتة (503/429)
-                try:
-                    part_data = await run_blocking(
-                        generate_story_part,
-                        topic=topic,
-                        part_number=part_num,
-                        total_parts=total_parts,
-                        scenes_per_part=scenes_per_part,
-                        previous_summary=previous_summary,
-                        known_characters=sorted({c.get("name") for s in all_scenes for c in s.get("characters", []) if c.get("name")}),
-                        known_backgrounds=sorted({s.get("background") for s in all_scenes if s.get("background")}),
-                        assets_dir=assets_dir,
-                        model_name=chain[midx],
-                    )
-                    break
-                except Exception as e:  # noqa: BLE001
-                    last_err = e
-                    kind, why = classify_gemini_error(e)
-                    if kind == "fatal" or attempt == 8:
-                        break
-                    fails += 1
-                    if kind in ("model", "backoff") or fails >= 2:  # بدّل فوراً للموديل اللي بعده (وبيلف على القائمة)
-                        midx = (midx + 1) % len(chain)
-                        fails = 0
-                    nxt = chain[midx]
-                    if kind == "model":
-                        wait = 1
-                    elif kind == "quick":
-                        wait = 3
-                    elif midx != 0:
-                        wait = 3  # لسه فيه موديل مجرّبناهوش في اللفة دي
-                    else:
-                        wait = min(10 * 2 ** cycles, 60)  # خلصت لفة كاملة: استنى 10، 20، 40، 60...
-                        cycles += 1
-                    await notify(
-                        f"⏳ تعذّر توليد الجزء {part_num}: {why}\n"
-                        f"إعادة المحاولة بعد {wait}ث ({attempt + 2}/9) — الموديل: {nxt}"
-                    )
-                    await asyncio.sleep(wait)
             if part_data is None:
-                raise RuntimeError(f"فشل توليد الجزء {part_num}: {last_err}")
+                part_data = await gemini_retry(
+                    f"توليد الجزء {part_num}",
+                    generate_story_part,
+                    topic=topic,
+                    part_number=part_num,
+                    total_parts=total_parts,
+                    scenes_per_part=scenes_per_part,
+                    previous_summary=previous_summary,
+                    previous_tail=previous_tail,
+                    outline=outline,
+                    background_usage=dict(Counter(x.get("background") for x in all_scenes if x.get("background"))),
+                    known_characters=sorted({c.get("name") for x in all_scenes for c in x.get("characters", []) if c.get("name")}),
+                    known_backgrounds=sorted({x.get("background") for x in all_scenes if x.get("background")}),
+                    assets_dir=assets_dir,
+                )
             if not part_file.exists():
                 _atomic_write(part_file, json.dumps(part_data, ensure_ascii=False))
 
@@ -233,11 +259,15 @@ async def run_cartoon_episode_pipeline(
                 sc["id"] = global_scene_counter
                 all_scenes.append(sc)
 
-            narr = [s.get("narration", "") for s in part_scenes if s.get("narration")]
-            if narr:
-                picks = narr[:2] + (narr[len(narr) // 2: len(narr) // 2 + 1]) + narr[-3:]
-                part_summaries.append(f"[ج{part_num}] " + " | ".join(dict.fromkeys(picks)))
-            previous_summary = " ".join(part_summaries)[-1200:]  # آخر ~1200 حرف: كل الأجزاء مش آخر جزء بس
+            narr = [x.get("narration", "") for x in part_scenes if x.get("narration")]
+            summ = (part_data.get("summary") or "").strip()
+            if not summ and narr:  # أجزاء قديمة من غير summary: اقتطاف احتياطي
+                picks = narr[:2] + narr[len(narr) // 2: len(narr) // 2 + 1] + narr[-3:]
+                summ = " | ".join(dict.fromkeys(picks))
+            if summ:
+                part_summaries.append(f"[ج{part_num}] {summ}")
+            previous_summary = "\n".join(part_summaries)[-3500:]
+            previous_tail = narr[-3:]
 
         # تنضيف نهائي: شيل "يتبع"، طابق الخلفية/المؤثر مع الكابشن، كسّر التكرار، وظبّط العدّاد التنازلي
         finalize_scenes(all_scenes, assets_dir)
