@@ -1,0 +1,426 @@
+import asyncio
+import functools
+import json
+import os
+import shutil
+import subprocess
+import time
+from concurrent.futures import ThreadPoolExecutor
+import threading
+from pathlib import Path
+from typing import Callable, Awaitable
+
+from engine.assets_manager import ensure_scene_assets
+from engine.script_gen import finalize_scenes, generate_story_part
+from engine.voice_and_concat import generate_narration, concat_scene_videos, split_for_telegram
+from engine.renderer import render_scene
+from engine.compress import compress_video, LIMIT_MB
+from storage.telegram_vault import TelegramVaultManager
+
+
+def _parse_res(value: str, default: tuple[int, int]) -> tuple[int, int]:
+    try:
+        w, h = value.lower().split("x")
+        return int(w), int(h)
+    except Exception:  # noqa: BLE001
+        return default
+
+
+def _mem_limit_mb() -> int | None:
+    """حد الرامات للحاوية (cgroup v2 ثم v1) بالميجا، أو None لو مش معروف/غير محدود."""
+    for path in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+        try:
+            raw = Path(path).read_text().strip()
+            if raw.isdigit() and int(raw) < 1 << 50:
+                return int(raw) // (1024 * 1024)
+        except Exception:  # noqa: BLE001
+            continue
+    return None
+
+
+def _make_silence(path: str, seconds: float) -> None:
+    """صوت صامت للمشاهد اللي ملهاش تعليق (بدل ما التوليد يفشل)."""
+    subprocess.run(
+        ["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono",
+         "-t", str(max(1.0, seconds)), "-c:a", "libmp3lame", "-q:a", "9", path],
+        check=True,
+    )
+
+
+def _fmt_eta(seconds: float) -> str:
+    m, s = divmod(int(seconds), 60)
+    return f"{m}د {s:02d}ث" if m else f"{s}ث"
+
+
+async def run_cartoon_episode_pipeline(
+    topic: str,
+    total_parts: int = 4,
+    scenes_per_part: int = 22,
+    assets_dir: str = "assets",
+    work_dir: str = "temp",
+    voice: str = "ar-EG-SalmaNeural",
+    vault: TelegramVaultManager | None = None,
+    archive_scenes_to_vault: bool = False,
+    on_progress: Callable[[str], Awaitable[None]] | None = None,
+    render_workers: int | None = None,
+    resolution: tuple[int, int] | None = None,
+    fps: int | None = None,
+    cancel_event: threading.Event | None = None,
+    auto_assets: bool = True,
+    resume: bool = False,
+) -> dict:
+    """
+    ينتج حلقة كرتون طويلة. التحسينات:
+    - كل الدوال الثقيلة بتشتغل في threads فلا تحجب event loop الخاص بالبوت.
+    - التعليق الصوتي (شبكة) والرسم (CPU) والرفع (شبكة) بيتداخلوا بدل ما يتنفذوا ورا بعض.
+    - ضبط السرعة من env: RENDER_WORKERS (افتراضي 2)، RENDER_RES (مثلاً 854x480)، RENDER_FPS.
+    """
+    # الافتراضي بيتظبط على رامات السيرفر: ≤ 512MB → عامل واحد و 854x480 (أمان من قتل ffmpeg)
+    mem = _mem_limit_mb()
+    low_mem = mem is not None and mem <= 512
+    workers = render_workers or int(os.getenv("RENDER_WORKERS", "1" if low_mem else "2"))
+    resolution = resolution or _parse_res(
+        os.getenv("RENDER_RES", "854x480" if low_mem else "1280x720"), (854, 480) if low_mem else (1280, 720)
+    )
+    fps = fps or int(os.getenv("RENDER_FPS", "12"))
+    tts_concurrency = int(os.getenv("TTS_CONCURRENCY", "4"))
+    upload_concurrency = int(os.getenv("UPLOAD_CONCURRENCY", "2"))
+
+    work_p = Path(work_dir)
+    episode_dir = work_p / "current_episode"
+    if episode_dir.exists() and not resume:
+        shutil.rmtree(episode_dir, ignore_errors=True)
+    episode_dir.mkdir(parents=True, exist_ok=True)
+
+    # ---- نقاط الحفظ: بتخلّي الحلقة تكمّل بعد أي إيقاف/restart من آخر حاجة خلصت ----
+    progress_path = episode_dir / "progress.json"
+    progress: dict = {"scenes": {}, "final": None}
+    if resume and progress_path.exists():
+        try:
+            progress = json.loads(progress_path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            progress = {"scenes": {}, "final": None}
+    if resume:  # امسح أي ملفات نص-مكتملة من التشغيل اللي اتقطع
+        for sub in ["frames_tmp", "concat_tmp"]:
+            shutil.rmtree(episode_dir / sub, ignore_errors=True)
+        for leftover in list(episode_dir.glob("voice_*.mp3")) + list(episode_dir.glob("*.part.mp4")):
+            leftover.unlink(missing_ok=True)
+
+    def _atomic_write(path: Path, text: str) -> None:
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+
+    def save_progress() -> None:
+        _atomic_write(progress_path, json.dumps(progress, ensure_ascii=False))
+
+    cancel_event = cancel_event or threading.Event()
+    started = time.monotonic()
+    pool = ThreadPoolExecutor(max_workers=workers + tts_concurrency + upload_concurrency + 2)
+    loop = asyncio.get_running_loop()
+
+    async def run_blocking(fn, **kwargs):
+        return await loop.run_in_executor(pool, functools.partial(fn, **kwargs))
+
+    async def notify(msg: str):
+        if on_progress:
+            try:
+                await on_progress(msg)
+            except Exception:  # noqa: BLE001  فشل إشعار لا يجب أن يوقف الإنتاج
+                pass
+
+    async def compress_if_big(path: str) -> None:
+        """لو الفيديو أكبر من حد التحميل (20MB) يتضغط في مكانه."""
+        try:
+            size = Path(path).stat().st_size
+            if size > LIMIT_MB * 1024 * 1024:
+                await notify(f"🗜️ الفيديو {size / 1048576:.0f}MB — جاري ضغطه لأقل من {LIMIT_MB:.0f}MB...")
+                await run_blocking(compress_video, src=path)
+                await notify(f"✅ بعد الضغط: {Path(path).stat().st_size / 1048576:.1f}MB")
+        except Exception as e:  # noqa: BLE001  فشل الضغط ما يوقفش الإنتاج (التقسيم هيشتغل بعده)
+            await notify(f"⚠️ تعذّر ضغط الفيديو: {str(e)[:120]}")
+
+    all_scenes: list[dict] = []
+    story_title = f"قصة: {topic[:50]}"
+    previous_summary = ""
+    part_summaries: list[str] = []
+    global_scene_counter = 0
+    tasks: list[asyncio.Task] = []
+
+    try:
+        # ---------- 1. السيناريو (متسلسل لأن كل جزء يعتمد على ملخص اللي قبله) ----------
+        for part_num in range(1, total_parts + 1):
+            part_file = episode_dir / f"part_{part_num:02d}.json"
+            part_data, last_err = None, None
+            if resume and part_file.exists():
+                try:
+                    part_data = json.loads(part_file.read_text(encoding="utf-8"))
+                    await notify(f"♻️ استرجاع سيناريو الجزء {part_num} من {total_parts} (كان متولّد قبل التوقف)")
+                except Exception:  # noqa: BLE001
+                    part_data = None
+            if part_data is None:
+                await notify(f"✍️ جاري توليد سيناريو الجزء {part_num} من {total_parts}...")
+            for attempt in range(6 if part_data is None else 0):  # إعادة محاولة لأخطاء Gemini المؤقتة (503/429)
+                try:
+                    part_data = await run_blocking(
+                        generate_story_part,
+                        topic=topic,
+                        part_number=part_num,
+                        total_parts=total_parts,
+                        scenes_per_part=scenes_per_part,
+                        previous_summary=previous_summary,
+                        known_characters=sorted({c.get("name") for s in all_scenes for c in s.get("characters", []) if c.get("name")}),
+                        known_backgrounds=sorted({s.get("background") for s in all_scenes if s.get("background")}),
+                        assets_dir=assets_dir,
+                    )
+                    break
+                except Exception as e:  # noqa: BLE001
+                    last_err = e
+                    if attempt == 5:
+                        break
+                    wait = min(10 * 2 ** attempt, 90)  # 10, 20, 40, 80, 90 ثانية
+                    await notify(
+                        f"⏳ Gemini مشغول (الجزء {part_num})، إعادة المحاولة بعد {wait}ث "
+                        f"({attempt + 2}/6)..."
+                    )
+                    await asyncio.sleep(wait)
+            if part_data is None:
+                raise RuntimeError(f"فشل توليد الجزء {part_num}: {last_err}")
+            if not part_file.exists():
+                _atomic_write(part_file, json.dumps(part_data, ensure_ascii=False))
+
+            if part_num == 1 and part_data.get("title"):
+                story_title = part_data["title"]
+
+            part_scenes = part_data.get("scenes", [])
+            for sc in part_scenes:
+                global_scene_counter += 1
+                sc["id"] = global_scene_counter
+                all_scenes.append(sc)
+
+            narr = [s.get("narration", "") for s in part_scenes if s.get("narration")]
+            if narr:
+                picks = narr[:2] + (narr[len(narr) // 2: len(narr) // 2 + 1]) + narr[-3:]
+                part_summaries.append(f"[ج{part_num}] " + " | ".join(dict.fromkeys(picks)))
+            previous_summary = " ".join(part_summaries)[-1200:]  # آخر ~1200 حرف: كل الأجزاء مش آخر جزء بس
+
+        # تنضيف نهائي: شيل "يتبع"، طابق الخلفية/المؤثر مع الكابشن، كسّر التكرار، وظبّط العدّاد التنازلي
+        finalize_scenes(all_scenes, assets_dir)
+
+        script_json_path = episode_dir / "script.json"
+        script_json_path.write_text(
+            json.dumps({"title": story_title, "scenes": all_scenes}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+
+        if vault:
+            try:
+                await vault.upload_file(
+                    key_name=f"script_{story_title[:25]}",
+                    file_path=str(script_json_path),
+                    caption=f"📜 سيناريو: {story_title}",
+                    delete_local_after=False,
+                )
+            except Exception:  # noqa: BLE001  فشل أرشفة السيناريو لا يوقف الإنتاج
+                pass
+
+        # ---------- 1.5 توليد أي أصول ناقصة (خلفيات/شخصيات) تلقائياً ----------
+        if auto_assets:
+            generated = await run_blocking(ensure_scene_assets, scenes=all_scenes, assets_dir=assets_dir)
+            if generated:
+                await notify(f"🎨 تم توليد {len(generated)} أصل ناقص تلقائياً (استبدلها بصورك متى شئت)")
+
+        final_info = progress.get("final") if resume else None
+        total_scenes = len(all_scenes)
+        if final_info and final_info.get("parts") and all(Path(x).exists() for x in final_info["parts"]):
+            await notify("♻️ الفيديو النهائي كان جاهز قبل التوقف، بكمّل من مرحلة الإرسال.")
+            final_video_path = final_info["path"]
+            final_parts = list(final_info["parts"])
+            # فيديو اتعمل قبل كده وكبير؟ اضغطه وأعد التقسيم لو لسه محتاج
+            if Path(final_video_path).exists() and Path(final_video_path).stat().st_size > LIMIT_MB * 1024 * 1024:
+                await compress_if_big(final_video_path)
+                for old_part in final_parts:
+                    if old_part != final_video_path:
+                        Path(old_part).unlink(missing_ok=True)
+                final_parts = await run_blocking(split_for_telegram, video_path=final_video_path)
+                progress["final"] = {"path": final_video_path, "parts": list(final_parts)}
+                save_progress()
+        else:
+            # ---------- 2. المشاهد: صوت ∥ رسم ∥ رفع بشكل متداخل ----------
+            total_scenes = len(all_scenes)
+            tts_sem = asyncio.Semaphore(tts_concurrency)
+            render_sem = asyncio.Semaphore(workers)
+            upload_sem = asyncio.Semaphore(upload_concurrency)
+            done = 0
+            new_done = 0
+            archive = bool(vault and archive_scenes_to_vault)
+
+            resumed_n = sum(1 for v in progress["scenes"].values() if v) if resume else 0
+            if resumed_n:
+                await notify(f"♻️ استكمال: {resumed_n} مشهد جاهز من قبل، باقي {total_scenes - resumed_n}")
+            await notify(
+                f"🎬 بدء تنفيذ {total_scenes} مشهد ({resolution[0]}x{resolution[1]} @ {fps}fps، {workers} عمّال)..."
+            )
+
+            async def process_scene(idx: int, scene: dict) -> tuple[str, str]:
+                nonlocal done, new_done
+                if cancel_event.is_set():
+                    raise asyncio.CancelledError()
+                audio_file = episode_dir / f"voice_{idx:04d}.mp3"
+                scene_mp4 = episode_dir / f"scene_{idx:04d}.mp4"
+                scene_tmp = episode_dir / f"scene_{idx:04d}.part.mp4"
+
+                # مشهد اتعمل قبل التوقف؟ استخدمه وما تعيدش رسمه
+                prev = progress["scenes"].get(str(idx)) if resume else None
+                if prev:
+                    kind_p, val_p = prev
+                    if kind_p == "vault" or (Path(val_p).exists() and Path(val_p).stat().st_size > 0):
+                        done += 1
+                        return (kind_p, val_p)
+
+                text = (scene.get("narration") or "").strip()
+                async with tts_sem:
+                    if text:
+                        await run_blocking(generate_narration, text=text, output_mp3=str(audio_file), voice=voice)
+                    else:
+                        await run_blocking(_make_silence, path=str(audio_file),
+                                           seconds=float(scene.get("duration_hint", 4)))
+
+                sfx_name = scene.get("sfx")
+                sfx_file = Path(assets_dir) / "sfx" / f"{sfx_name}.mp3" if sfx_name else None
+                sfx_path_str = str(sfx_file) if (sfx_file and sfx_file.exists()) else None
+
+                async with render_sem:
+                    for render_try in range(3):  # ffmpeg ممكن يتقتل لنقص الرامات: حاول تاني
+                        try:
+                            await run_blocking(
+                                render_scene,
+                                scene=scene,
+                                audio_path=str(audio_file),
+                                output_mp4=str(scene_tmp),
+                                assets_dir=assets_dir,
+                                work_dir=str(episode_dir / "frames_tmp"),
+                                resolution=resolution,
+                                fps=fps,
+                                sfx_path=sfx_path_str,
+                                should_stop=cancel_event.is_set,
+                            )
+                            break
+                        except RuntimeError:
+                            if render_try == 2 or cancel_event.is_set():
+                                raise
+                            scene_tmp.unlink(missing_ok=True)
+                            await asyncio.sleep(3)
+                audio_file.unlink(missing_ok=True)
+                os.replace(scene_tmp, scene_mp4)  # المشهد ما يتعتبرش جاهز إلا بعد اكتماله
+
+                result = ("local", str(scene_mp4))
+                if archive:
+                    async with upload_sem:
+                        try:
+                            rec = await vault.upload_file(
+                                key_name=f"ep_scene_{idx:04d}",
+                                file_path=str(scene_mp4),
+                                caption=f"🎞️ {story_title} - مشهد {idx}",
+                                delete_local_after=True,
+                            )
+                            result = ("vault", rec["key"])
+                        except Exception:  # noqa: BLE001  لو الرفع فشل يفضل المشهد محلياً
+                            pass
+
+                done += 1
+                new_done += 1
+                progress["scenes"][str(idx)] = [result[0], result[1]]
+                save_progress()
+                if done == 1 or done % 10 == 0 or done == total_scenes:
+                    elapsed = time.monotonic() - started
+                    eta = (elapsed / max(new_done, 1)) * (total_scenes - done)
+                    await notify(f"🎬 اكتمل {done}/{total_scenes} مشهد — المتبقي تقريباً {_fmt_eta(eta)}")
+                return result
+
+            tasks = [asyncio.create_task(process_scene(i, sc)) for i, sc in enumerate(all_scenes, start=1)]
+            scene_results: list[tuple[str, str]] = list(await asyncio.gather(*tasks))  # يحافظ على ترتيب المشاهد
+
+            # ---------- استرجاع المشاهد المؤرشفة (بالتوازي) ----------
+            if any(kind == "vault" for kind, _ in scene_results):
+                await notify("📥 جاري استرجاع المشاهد من مخزن تليجرام للدمج النهائي...")
+                dl_sem = asyncio.Semaphore(3)
+
+                async def restore(i: int, kind: str, val: str) -> str:
+                    if kind == "local":
+                        return val
+                    dest = episode_dir / f"restored_{i:04d}.mp4"
+                    async with dl_sem:
+                        await vault.download_file(val, str(dest))
+                    return str(dest)
+
+                local_clips = list(await asyncio.gather(
+                    *[restore(i, k, v) for i, (k, v) in enumerate(scene_results, start=1)]
+                ))
+            else:
+                local_clips = [v for _, v in scene_results]
+
+            # ---------- 3. الدمج النهائي ----------
+            await notify("🧩 جاري دمج كل المشاهد في الفيديو النهائي...")
+            final_video_path = str(episode_dir / "final_episode.mp4")
+            await run_blocking(
+                concat_scene_videos,
+                scene_mp4_list=local_clips,
+                output_final_mp4=final_video_path,
+                work_dir=str(episode_dir / "concat_tmp"),
+                cleanup_scenes=True,
+            )
+
+            await compress_if_big(final_video_path)
+            # تليجرام (للبوتات) بيسمح بـ 50MB بس: لو الفيديو أكبر بيتقسّم لأجزاء متتابعة
+            final_parts: list[str] = await run_blocking(split_for_telegram, video_path=final_video_path)
+            if len(final_parts) > 1:
+                await notify(f"✂️ الفيديو أكبر من حد تليجرام، اتقسّم لـ {len(final_parts)} أجزاء.")
+            progress["final"] = {"path": final_video_path, "parts": list(final_parts)}
+            save_progress()
+
+        vault_records: list[dict] = []
+        if vault:
+            await notify("☁️ جاري رفع الفيديو النهائي إلى مخزن تليجرام...")
+            for n, part in enumerate(final_parts, start=1):
+                suffix = f"_part{n:02d}" if len(final_parts) > 1 else ""
+                try:
+                    vault_records.append(await vault.upload_file(
+                        key_name=f"final_{story_title[:30]}{suffix}",
+                        file_path=part,
+                        caption=f"🎬 {story_title}{f' (جزء {n}/{len(final_parts)})' if suffix else ''}\nعدد المشاهد: {total_scenes}",
+                        delete_local_after=False,
+                    ))
+                except Exception as e:  # noqa: BLE001
+                    await notify(f"⚠️ تعذّر رفع الجزء {n} للمخزن: {str(e)[:120]}")
+
+        return {
+            "title": story_title,
+            "total_scenes": total_scenes,
+            "final_video_path": final_video_path,
+            "final_parts": final_parts,
+            "vault_record": vault_records[0] if vault_records else None,
+            "vault_records": vault_records,
+            "elapsed_sec": int(time.monotonic() - started),
+        }
+
+    except asyncio.CancelledError:
+        cancel_event.set()  # يوقف الـ threads اللي بترسم دلوقتي
+        raise
+
+    finally:
+        # لو حصل خطأ: أوقف باقي المهام المعلّقة بدل ما تكمل في الخلفية
+        cancel_event.set()
+        for t in tasks:
+            if not t.done():
+                t.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        pool.shutdown(wait=False, cancel_futures=True)
+
+        for sub in ["frames_tmp", "concat_tmp"]:
+            p = episode_dir / sub
+            if p.exists():
+                shutil.rmtree(p, ignore_errors=True)
+        for leftover in episode_dir.glob("voice_*.mp3"):
+            leftover.unlink(missing_ok=True)
