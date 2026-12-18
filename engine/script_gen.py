@@ -11,6 +11,61 @@ ALLOWED_ACTIONS = ["idle", "walk", "idle_shake", "pop_in"]
 ALLOWED_CAMERAS = ["static", "zoom_in_slow", "snap_zoom_face", "pan_right", "pan_left"]
 ALLOWED_POSITIONS = ["left", "center", "right", "left_to_center"]
 
+# ---------------------------------------------------------------- اختيار الموديلات
+_DEAD_MODELS: set[str] = set()      # موديلات رجّعت 404 (مقفولة) — نتخطاها بعد كده
+_DISCOVERED: list[str] | None = None
+_SKIP_WORDS = ("image", "tts", "live", "audio", "embedding", "imagen", "veo", "robotics", "computer-use")
+_TRANSIENT = ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED", "500", "INTERNAL", "504", "DEADLINE")
+_GONE = ("404", "NOT_FOUND", "no longer available")
+
+
+def _discover_models(client) -> list[str]:
+    """يسأل الـ API عن الموديلات المتاحة لحسابك فعلاً (flash أولاً، الأحدث أولاً)."""
+    global _DISCOVERED
+    if _DISCOVERED is not None:
+        return _DISCOVERED
+    found: list[str] = []
+    try:
+        for m in client.models.list():
+            name = (getattr(m, "name", "") or "").replace("models/", "")
+            actions = getattr(m, "supported_actions", None) or []
+            if not name.startswith("gemini") or any(w in name for w in _SKIP_WORDS):
+                continue
+            if actions and "generateContent" not in actions:
+                continue
+            found.append(name)
+    except Exception:  # noqa: BLE001
+        found = []
+    found.sort(key=lambda n: ("flash" not in n, "lite" not in n, n), reverse=False)
+    # الأحدث أولاً داخل نفس الفئة
+    flash = sorted([n for n in found if "flash" in n], reverse=True)
+    others = sorted([n for n in found if "flash" not in n], reverse=True)
+    _DISCOVERED = flash + others
+    return _DISCOVERED
+
+
+def _model_candidates(client, primary: str) -> list[str]:
+    extra = [m.strip() for m in os.environ.get("GEMINI_FALLBACK_MODELS", "").split(",") if m.strip()]
+    ordered = [primary, "gemini-3.5-flash-lite", *extra, *_discover_models(client)[:8]]
+    out = [m for m in dict.fromkeys(ordered) if m and m not in _DEAD_MODELS]
+    return out or [primary]
+
+
+def list_all_models() -> dict:
+    """للأمر /models: كل الموديلات المتاحة للمفتاح + الترتيب اللي البوت هيجرّبه. بيحدّث الكاش."""
+    global _DISCOVERED
+    api_key = os.environ.get("GEMINI_API_KEY")
+    if not api_key:
+        raise ValueError("GEMINI_API_KEY غير مضبوط في متغيرات البيئة.")
+    client = genai.Client(api_key=api_key)
+    all_names = sorted(
+        (getattr(m, "name", "") or "").replace("models/", "") for m in client.models.list()
+    )
+    _DISCOVERED = None          # إعادة اكتشاف من جديد
+    _DEAD_MODELS.clear()
+    primary = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
+    return {"all": all_names, "order": _model_candidates(client, primary), "primary": primary}
+
 
 def get_response_schema() -> dict:
     """Schema كـ dict عادي (أضمن من بناء types.Schema يدوياً) مع enum لتقييد القيم."""
@@ -110,21 +165,27 @@ def generate_story_part(
         response_schema=get_response_schema(),
         temperature=0.8,
     )
-    # لو الموديل اتقفل (404 / no longer available) جرّب البدائل بالترتيب
-    candidates = list(dict.fromkeys([model_name, "gemini-3.5-flash-lite"]))
-    response, last_err = None, None
-    for m in candidates:
+    # جرّب الموديلات بالترتيب: لو واحد مقفول (404) أو مشغول (503/429) روح للتالي
+    response, last_err, tried = None, None, []
+    for m in _model_candidates(client, model_name):
         try:
             response = client.models.generate_content(model=m, contents=prompt, config=config)
-            break
+            if response is not None and response.text:
+                break
+            last_err = ValueError(f"{m}: رد فاضي")
+            response = None
         except Exception as e:  # noqa: BLE001
             last_err = e
             msg = str(e)
-            if "404" in msg or "NOT_FOUND" in msg or "no longer available" in msg:
+            tried.append(m)
+            if any(k in msg for k in _GONE):
+                _DEAD_MODELS.add(m)
                 continue
+            if any(k in msg for k in _TRANSIENT) or "400" in msg or "INVALID_ARGUMENT" in msg:
+                continue  # 400: الموديل ممكن ما يدعمش الـ schema، جرّب غيره
             raise
     if response is None:
-        raise last_err
+        raise RuntimeError(f"كل الموديلات فشلت ({', '.join(tried) or '—'}). آخر خطأ: {last_err}")
     if not response.text:
         raise ValueError("Gemini رجّع رد فاضي (غالباً فلتر أمان أو ضغط على الـ API).")
 
