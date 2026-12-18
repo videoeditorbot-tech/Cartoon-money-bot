@@ -54,6 +54,7 @@ async def run_cartoon_episode_pipeline(
     fps: int | None = None,
     cancel_event: threading.Event | None = None,
     auto_assets: bool = True,
+    resume: bool = False,
 ) -> dict:
     """
     ينتج حلقة كرتون طويلة. التحسينات:
@@ -69,9 +70,31 @@ async def run_cartoon_episode_pipeline(
 
     work_p = Path(work_dir)
     episode_dir = work_p / "current_episode"
-    if episode_dir.exists():
+    if episode_dir.exists() and not resume:
         shutil.rmtree(episode_dir, ignore_errors=True)
     episode_dir.mkdir(parents=True, exist_ok=True)
+
+    # ---- نقاط الحفظ: بتخلّي الحلقة تكمّل بعد أي إيقاف/restart من آخر حاجة خلصت ----
+    progress_path = episode_dir / "progress.json"
+    progress: dict = {"scenes": {}, "final": None}
+    if resume and progress_path.exists():
+        try:
+            progress = json.loads(progress_path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            progress = {"scenes": {}, "final": None}
+    if resume:  # امسح أي ملفات نص-مكتملة من التشغيل اللي اتقطع
+        for sub in ["frames_tmp", "concat_tmp"]:
+            shutil.rmtree(episode_dir / sub, ignore_errors=True)
+        for leftover in list(episode_dir.glob("voice_*.mp3")) + list(episode_dir.glob("*.part.mp4")):
+            leftover.unlink(missing_ok=True)
+
+    def _atomic_write(path: Path, text: str) -> None:
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+
+    def save_progress() -> None:
+        _atomic_write(progress_path, json.dumps(progress, ensure_ascii=False))
 
     cancel_event = cancel_event or threading.Event()
     started = time.monotonic()
@@ -97,10 +120,17 @@ async def run_cartoon_episode_pipeline(
     try:
         # ---------- 1. السيناريو (متسلسل لأن كل جزء يعتمد على ملخص اللي قبله) ----------
         for part_num in range(1, total_parts + 1):
-            await notify(f"✍️ جاري توليد سيناريو الجزء {part_num} من {total_parts}...")
-
+            part_file = episode_dir / f"part_{part_num:02d}.json"
             part_data, last_err = None, None
-            for attempt in range(6):  # إعادة محاولة لأخطاء Gemini المؤقتة (503/429)
+            if resume and part_file.exists():
+                try:
+                    part_data = json.loads(part_file.read_text(encoding="utf-8"))
+                    await notify(f"♻️ استرجاع سيناريو الجزء {part_num} من {total_parts} (كان متولّد قبل التوقف)")
+                except Exception:  # noqa: BLE001
+                    part_data = None
+            if part_data is None:
+                await notify(f"✍️ جاري توليد سيناريو الجزء {part_num} من {total_parts}...")
+            for attempt in range(6 if part_data is None else 0):  # إعادة محاولة لأخطاء Gemini المؤقتة (503/429)
                 try:
                     part_data = await run_blocking(
                         generate_story_part,
@@ -126,6 +156,8 @@ async def run_cartoon_episode_pipeline(
                     await asyncio.sleep(wait)
             if part_data is None:
                 raise RuntimeError(f"فشل توليد الجزء {part_num}: {last_err}")
+            if not part_file.exists():
+                _atomic_write(part_file, json.dumps(part_data, ensure_ascii=False))
 
             if part_num == 1 and part_data.get("title"):
                 story_title = part_data["title"]
@@ -162,110 +194,136 @@ async def run_cartoon_episode_pipeline(
             if generated:
                 await notify(f"🎨 تم توليد {len(generated)} أصل ناقص تلقائياً (استبدلها بصورك متى شئت)")
 
-        # ---------- 2. المشاهد: صوت ∥ رسم ∥ رفع بشكل متداخل ----------
+        final_info = progress.get("final") if resume else None
         total_scenes = len(all_scenes)
-        tts_sem = asyncio.Semaphore(tts_concurrency)
-        render_sem = asyncio.Semaphore(workers)
-        upload_sem = asyncio.Semaphore(upload_concurrency)
-        done = 0
-        archive = bool(vault and archive_scenes_to_vault)
-
-        await notify(
-            f"🎬 بدء تنفيذ {total_scenes} مشهد ({resolution[0]}x{resolution[1]} @ {fps}fps، {workers} عمّال)..."
-        )
-
-        async def process_scene(idx: int, scene: dict) -> tuple[str, str]:
-            nonlocal done
-            if cancel_event.is_set():
-                raise asyncio.CancelledError()
-            audio_file = episode_dir / f"voice_{idx:04d}.mp3"
-            scene_mp4 = episode_dir / f"scene_{idx:04d}.mp4"
-
-            text = (scene.get("narration") or "").strip()
-            async with tts_sem:
-                if text:
-                    await run_blocking(generate_narration, text=text, output_mp3=str(audio_file), voice=voice)
-                else:
-                    await run_blocking(_make_silence, path=str(audio_file),
-                                       seconds=float(scene.get("duration_hint", 4)))
-
-            sfx_name = scene.get("sfx")
-            sfx_file = Path(assets_dir) / "sfx" / f"{sfx_name}.mp3" if sfx_name else None
-            sfx_path_str = str(sfx_file) if (sfx_file and sfx_file.exists()) else None
-
-            async with render_sem:
-                await run_blocking(
-                    render_scene,
-                    scene=scene,
-                    audio_path=str(audio_file),
-                    output_mp4=str(scene_mp4),
-                    assets_dir=assets_dir,
-                    work_dir=str(episode_dir / "frames_tmp"),
-                    resolution=resolution,
-                    fps=fps,
-                    sfx_path=sfx_path_str,
-                    should_stop=cancel_event.is_set,
-                )
-            audio_file.unlink(missing_ok=True)
-
-            result = ("local", str(scene_mp4))
-            if archive:
-                async with upload_sem:
-                    try:
-                        rec = await vault.upload_file(
-                            key_name=f"ep_scene_{idx:04d}",
-                            file_path=str(scene_mp4),
-                            caption=f"🎞️ {story_title} - مشهد {idx}",
-                            delete_local_after=True,
-                        )
-                        result = ("vault", rec["key"])
-                    except Exception:  # noqa: BLE001  لو الرفع فشل يفضل المشهد محلياً
-                        pass
-
-            done += 1
-            if done == 1 or done % 10 == 0 or done == total_scenes:
-                elapsed = time.monotonic() - started
-                eta = (elapsed / done) * (total_scenes - done)
-                await notify(f"🎬 اكتمل {done}/{total_scenes} مشهد — المتبقي تقريباً {_fmt_eta(eta)}")
-            return result
-
-        tasks = [asyncio.create_task(process_scene(i, sc)) for i, sc in enumerate(all_scenes, start=1)]
-        scene_results: list[tuple[str, str]] = list(await asyncio.gather(*tasks))  # يحافظ على ترتيب المشاهد
-
-        # ---------- استرجاع المشاهد المؤرشفة (بالتوازي) ----------
-        if any(kind == "vault" for kind, _ in scene_results):
-            await notify("📥 جاري استرجاع المشاهد من مخزن تليجرام للدمج النهائي...")
-            dl_sem = asyncio.Semaphore(3)
-
-            async def restore(i: int, kind: str, val: str) -> str:
-                if kind == "local":
-                    return val
-                dest = episode_dir / f"restored_{i:04d}.mp4"
-                async with dl_sem:
-                    await vault.download_file(val, str(dest))
-                return str(dest)
-
-            local_clips = list(await asyncio.gather(
-                *[restore(i, k, v) for i, (k, v) in enumerate(scene_results, start=1)]
-            ))
+        if final_info and final_info.get("parts") and all(Path(x).exists() for x in final_info["parts"]):
+            await notify("♻️ الفيديو النهائي كان جاهز قبل التوقف، بكمّل من مرحلة الإرسال.")
+            final_video_path = final_info["path"]
+            final_parts = list(final_info["parts"])
         else:
-            local_clips = [v for _, v in scene_results]
+            # ---------- 2. المشاهد: صوت ∥ رسم ∥ رفع بشكل متداخل ----------
+            total_scenes = len(all_scenes)
+            tts_sem = asyncio.Semaphore(tts_concurrency)
+            render_sem = asyncio.Semaphore(workers)
+            upload_sem = asyncio.Semaphore(upload_concurrency)
+            done = 0
+            new_done = 0
+            archive = bool(vault and archive_scenes_to_vault)
 
-        # ---------- 3. الدمج النهائي ----------
-        await notify("🧩 جاري دمج كل المشاهد في الفيديو النهائي...")
-        final_video_path = str(episode_dir / "final_episode.mp4")
-        await run_blocking(
-            concat_scene_videos,
-            scene_mp4_list=local_clips,
-            output_final_mp4=final_video_path,
-            work_dir=str(episode_dir / "concat_tmp"),
-            cleanup_scenes=True,
-        )
+            resumed_n = sum(1 for v in progress["scenes"].values() if v) if resume else 0
+            if resumed_n:
+                await notify(f"♻️ استكمال: {resumed_n} مشهد جاهز من قبل، باقي {total_scenes - resumed_n}")
+            await notify(
+                f"🎬 بدء تنفيذ {total_scenes} مشهد ({resolution[0]}x{resolution[1]} @ {fps}fps، {workers} عمّال)..."
+            )
 
-        # تليجرام (للبوتات) بيسمح بـ 50MB بس: لو الفيديو أكبر بيتقسّم لأجزاء متتابعة
-        final_parts: list[str] = await run_blocking(split_for_telegram, video_path=final_video_path)
-        if len(final_parts) > 1:
-            await notify(f"✂️ الفيديو أكبر من حد تليجرام، اتقسّم لـ {len(final_parts)} أجزاء.")
+            async def process_scene(idx: int, scene: dict) -> tuple[str, str]:
+                nonlocal done, new_done
+                if cancel_event.is_set():
+                    raise asyncio.CancelledError()
+                audio_file = episode_dir / f"voice_{idx:04d}.mp3"
+                scene_mp4 = episode_dir / f"scene_{idx:04d}.mp4"
+                scene_tmp = episode_dir / f"scene_{idx:04d}.part.mp4"
+
+                # مشهد اتعمل قبل التوقف؟ استخدمه وما تعيدش رسمه
+                prev = progress["scenes"].get(str(idx)) if resume else None
+                if prev:
+                    kind_p, val_p = prev
+                    if kind_p == "vault" or (Path(val_p).exists() and Path(val_p).stat().st_size > 0):
+                        done += 1
+                        return (kind_p, val_p)
+
+                text = (scene.get("narration") or "").strip()
+                async with tts_sem:
+                    if text:
+                        await run_blocking(generate_narration, text=text, output_mp3=str(audio_file), voice=voice)
+                    else:
+                        await run_blocking(_make_silence, path=str(audio_file),
+                                           seconds=float(scene.get("duration_hint", 4)))
+
+                sfx_name = scene.get("sfx")
+                sfx_file = Path(assets_dir) / "sfx" / f"{sfx_name}.mp3" if sfx_name else None
+                sfx_path_str = str(sfx_file) if (sfx_file and sfx_file.exists()) else None
+
+                async with render_sem:
+                    await run_blocking(
+                        render_scene,
+                        scene=scene,
+                        audio_path=str(audio_file),
+                        output_mp4=str(scene_tmp),
+                        assets_dir=assets_dir,
+                        work_dir=str(episode_dir / "frames_tmp"),
+                        resolution=resolution,
+                        fps=fps,
+                        sfx_path=sfx_path_str,
+                        should_stop=cancel_event.is_set,
+                    )
+                audio_file.unlink(missing_ok=True)
+                os.replace(scene_tmp, scene_mp4)  # المشهد ما يتعتبرش جاهز إلا بعد اكتماله
+
+                result = ("local", str(scene_mp4))
+                if archive:
+                    async with upload_sem:
+                        try:
+                            rec = await vault.upload_file(
+                                key_name=f"ep_scene_{idx:04d}",
+                                file_path=str(scene_mp4),
+                                caption=f"🎞️ {story_title} - مشهد {idx}",
+                                delete_local_after=True,
+                            )
+                            result = ("vault", rec["key"])
+                        except Exception:  # noqa: BLE001  لو الرفع فشل يفضل المشهد محلياً
+                            pass
+
+                done += 1
+                new_done += 1
+                progress["scenes"][str(idx)] = [result[0], result[1]]
+                save_progress()
+                if done == 1 or done % 10 == 0 or done == total_scenes:
+                    elapsed = time.monotonic() - started
+                    eta = (elapsed / max(new_done, 1)) * (total_scenes - done)
+                    await notify(f"🎬 اكتمل {done}/{total_scenes} مشهد — المتبقي تقريباً {_fmt_eta(eta)}")
+                return result
+
+            tasks = [asyncio.create_task(process_scene(i, sc)) for i, sc in enumerate(all_scenes, start=1)]
+            scene_results: list[tuple[str, str]] = list(await asyncio.gather(*tasks))  # يحافظ على ترتيب المشاهد
+
+            # ---------- استرجاع المشاهد المؤرشفة (بالتوازي) ----------
+            if any(kind == "vault" for kind, _ in scene_results):
+                await notify("📥 جاري استرجاع المشاهد من مخزن تليجرام للدمج النهائي...")
+                dl_sem = asyncio.Semaphore(3)
+
+                async def restore(i: int, kind: str, val: str) -> str:
+                    if kind == "local":
+                        return val
+                    dest = episode_dir / f"restored_{i:04d}.mp4"
+                    async with dl_sem:
+                        await vault.download_file(val, str(dest))
+                    return str(dest)
+
+                local_clips = list(await asyncio.gather(
+                    *[restore(i, k, v) for i, (k, v) in enumerate(scene_results, start=1)]
+                ))
+            else:
+                local_clips = [v for _, v in scene_results]
+
+            # ---------- 3. الدمج النهائي ----------
+            await notify("🧩 جاري دمج كل المشاهد في الفيديو النهائي...")
+            final_video_path = str(episode_dir / "final_episode.mp4")
+            await run_blocking(
+                concat_scene_videos,
+                scene_mp4_list=local_clips,
+                output_final_mp4=final_video_path,
+                work_dir=str(episode_dir / "concat_tmp"),
+                cleanup_scenes=True,
+            )
+
+            # تليجرام (للبوتات) بيسمح بـ 50MB بس: لو الفيديو أكبر بيتقسّم لأجزاء متتابعة
+            final_parts: list[str] = await run_blocking(split_for_telegram, video_path=final_video_path)
+            if len(final_parts) > 1:
+                await notify(f"✂️ الفيديو أكبر من حد تليجرام، اتقسّم لـ {len(final_parts)} أجزاء.")
+            progress["final"] = {"path": final_video_path, "parts": list(final_parts)}
+            save_progress()
 
         vault_records: list[dict] = []
         if vault:
