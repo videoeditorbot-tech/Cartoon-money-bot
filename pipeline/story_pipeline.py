@@ -14,6 +14,7 @@ from engine.assets_manager import ensure_scene_assets
 from engine.script_gen import generate_story_part
 from engine.voice_and_concat import generate_narration, concat_scene_videos, split_for_telegram
 from engine.renderer import render_scene
+from engine.compress import compress_video, LIMIT_MB
 from storage.telegram_vault import TelegramVaultManager
 
 
@@ -128,6 +129,17 @@ async def run_cartoon_episode_pipeline(
             except Exception:  # noqa: BLE001  فشل إشعار لا يجب أن يوقف الإنتاج
                 pass
 
+    async def compress_if_big(path: str) -> None:
+        """لو الفيديو أكبر من حد التحميل (20MB) يتضغط في مكانه."""
+        try:
+            size = Path(path).stat().st_size
+            if size > LIMIT_MB * 1024 * 1024:
+                await notify(f"🗜️ الفيديو {size / 1048576:.0f}MB — جاري ضغطه لأقل من {LIMIT_MB:.0f}MB...")
+                await run_blocking(compress_video, src=path)
+                await notify(f"✅ بعد الضغط: {Path(path).stat().st_size / 1048576:.1f}MB")
+        except Exception as e:  # noqa: BLE001  فشل الضغط ما يوقفش الإنتاج (التقسيم هيشتغل بعده)
+            await notify(f"⚠️ تعذّر ضغط الفيديو: {str(e)[:120]}")
+
     all_scenes: list[dict] = []
     story_title = f"قصة: {topic[:50]}"
     previous_summary = ""
@@ -217,6 +229,15 @@ async def run_cartoon_episode_pipeline(
             await notify("♻️ الفيديو النهائي كان جاهز قبل التوقف، بكمّل من مرحلة الإرسال.")
             final_video_path = final_info["path"]
             final_parts = list(final_info["parts"])
+            # فيديو اتعمل قبل كده وكبير؟ اضغطه وأعد التقسيم لو لسه محتاج
+            if Path(final_video_path).exists() and Path(final_video_path).stat().st_size > LIMIT_MB * 1024 * 1024:
+                await compress_if_big(final_video_path)
+                for old_part in final_parts:
+                    if old_part != final_video_path:
+                        Path(old_part).unlink(missing_ok=True)
+                final_parts = await run_blocking(split_for_telegram, video_path=final_video_path)
+                progress["final"] = {"path": final_video_path, "parts": list(final_parts)}
+                save_progress()
         else:
             # ---------- 2. المشاهد: صوت ∥ رسم ∥ رفع بشكل متداخل ----------
             total_scenes = len(all_scenes)
@@ -343,6 +364,7 @@ async def run_cartoon_episode_pipeline(
                 cleanup_scenes=True,
             )
 
+            await compress_if_big(final_video_path)
             # تليجرام (للبوتات) بيسمح بـ 50MB بس: لو الفيديو أكبر بيتقسّم لأجزاء متتابعة
             final_parts: list[str] = await run_blocking(split_for_telegram, video_path=final_video_path)
             if len(final_parts) > 1:
