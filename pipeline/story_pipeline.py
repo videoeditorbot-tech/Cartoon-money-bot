@@ -100,7 +100,7 @@ async def run_cartoon_episode_pipeline(
             await notify(f"✍️ جاري توليد سيناريو الجزء {part_num} من {total_parts}...")
 
             part_data, last_err = None, None
-            for attempt in range(3):  # إعادة محاولة لأخطاء Gemini المؤقتة
+            for attempt in range(6):  # إعادة محاولة لأخطاء Gemini المؤقتة (503/429)
                 try:
                     part_data = await run_blocking(
                         generate_story_part,
@@ -116,7 +116,14 @@ async def run_cartoon_episode_pipeline(
                     break
                 except Exception as e:  # noqa: BLE001
                     last_err = e
-                    await asyncio.sleep(3 * (attempt + 1))
+                    if attempt == 5:
+                        break
+                    wait = min(10 * 2 ** attempt, 90)  # 10, 20, 40, 80, 90 ثانية
+                    await notify(
+                        f"⏳ Gemini مشغول (الجزء {part_num})، إعادة المحاولة بعد {wait}ث "
+                        f"({attempt + 2}/6)..."
+                    )
+                    await asyncio.sleep(wait)
             if part_data is None:
                 raise RuntimeError(f"فشل توليد الجزء {part_num}: {last_err}")
 
