@@ -86,7 +86,7 @@ async def run_cartoon_episode_pipeline(
         os.getenv("RENDER_RES", "854x480" if low_mem else "1280x720"), (854, 480) if low_mem else (1280, 720)
     )
     fps = fps or int(os.getenv("RENDER_FPS", "12"))
-    tts_concurrency = int(os.getenv("TTS_CONCURRENCY", "4"))
+    tts_concurrency = int(os.getenv("TTS_CONCURRENCY", "2"))
     upload_concurrency = int(os.getenv("UPLOAD_CONCURRENCY", "2"))
 
     work_p = Path(work_dir)
@@ -243,6 +243,7 @@ async def run_cartoon_episode_pipeline(
                     previous_tail=previous_tail,
                     outline=outline,
                     background_usage=dict(Counter(x.get("background") for x in all_scenes if x.get("background"))),
+                    character_usage=dict(Counter(c.get("name") for x in all_scenes for c in x.get("characters", []) if c.get("name"))),
                     known_characters=sorted({c.get("name") for x in all_scenes for c in x.get("characters", []) if c.get("name")}),
                     known_backgrounds=sorted({x.get("background") for x in all_scenes if x.get("background")}),
                     assets_dir=assets_dir,
