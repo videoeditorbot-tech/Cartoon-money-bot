@@ -25,6 +25,18 @@ def _parse_res(value: str, default: tuple[int, int]) -> tuple[int, int]:
         return default
 
 
+def _mem_limit_mb() -> int | None:
+    """حد الرامات للحاوية (cgroup v2 ثم v1) بالميجا، أو None لو مش معروف/غير محدود."""
+    for path in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+        try:
+            raw = Path(path).read_text().strip()
+            if raw.isdigit() and int(raw) < 1 << 50:
+                return int(raw) // (1024 * 1024)
+        except Exception:  # noqa: BLE001
+            continue
+    return None
+
+
 def _make_silence(path: str, seconds: float) -> None:
     """صوت صامت للمشاهد اللي ملهاش تعليق (بدل ما التوليد يفشل)."""
     subprocess.run(
@@ -62,8 +74,13 @@ async def run_cartoon_episode_pipeline(
     - التعليق الصوتي (شبكة) والرسم (CPU) والرفع (شبكة) بيتداخلوا بدل ما يتنفذوا ورا بعض.
     - ضبط السرعة من env: RENDER_WORKERS (افتراضي 2)، RENDER_RES (مثلاً 854x480)، RENDER_FPS.
     """
-    workers = render_workers or int(os.getenv("RENDER_WORKERS", "2"))
-    resolution = resolution or _parse_res(os.getenv("RENDER_RES", "1280x720"), (1280, 720))
+    # الافتراضي بيتظبط على رامات السيرفر: ≤ 512MB → عامل واحد و 854x480 (أمان من قتل ffmpeg)
+    mem = _mem_limit_mb()
+    low_mem = mem is not None and mem <= 512
+    workers = render_workers or int(os.getenv("RENDER_WORKERS", "1" if low_mem else "2"))
+    resolution = resolution or _parse_res(
+        os.getenv("RENDER_RES", "854x480" if low_mem else "1280x720"), (854, 480) if low_mem else (1280, 720)
+    )
     fps = fps or int(os.getenv("RENDER_FPS", "12"))
     tts_concurrency = int(os.getenv("TTS_CONCURRENCY", "4"))
     upload_concurrency = int(os.getenv("UPLOAD_CONCURRENCY", "2"))
@@ -246,18 +263,26 @@ async def run_cartoon_episode_pipeline(
                 sfx_path_str = str(sfx_file) if (sfx_file and sfx_file.exists()) else None
 
                 async with render_sem:
-                    await run_blocking(
-                        render_scene,
-                        scene=scene,
-                        audio_path=str(audio_file),
-                        output_mp4=str(scene_tmp),
-                        assets_dir=assets_dir,
-                        work_dir=str(episode_dir / "frames_tmp"),
-                        resolution=resolution,
-                        fps=fps,
-                        sfx_path=sfx_path_str,
-                        should_stop=cancel_event.is_set,
-                    )
+                    for render_try in range(3):  # ffmpeg ممكن يتقتل لنقص الرامات: حاول تاني
+                        try:
+                            await run_blocking(
+                                render_scene,
+                                scene=scene,
+                                audio_path=str(audio_file),
+                                output_mp4=str(scene_tmp),
+                                assets_dir=assets_dir,
+                                work_dir=str(episode_dir / "frames_tmp"),
+                                resolution=resolution,
+                                fps=fps,
+                                sfx_path=sfx_path_str,
+                                should_stop=cancel_event.is_set,
+                            )
+                            break
+                        except RuntimeError:
+                            if render_try == 2 or cancel_event.is_set():
+                                raise
+                            scene_tmp.unlink(missing_ok=True)
+                            await asyncio.sleep(3)
                 audio_file.unlink(missing_ok=True)
                 os.replace(scene_tmp, scene_mp4)  # المشهد ما يتعتبرش جاهز إلا بعد اكتماله
 
