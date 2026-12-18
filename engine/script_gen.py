@@ -83,6 +83,7 @@ def get_response_schema() -> dict:
             "action": {"type": "STRING", "enum": ALLOWED_ACTIONS},
             "emotion": {"type": "STRING", "enum": ALLOWED_EMOTIONS},
             "talking": {"type": "BOOLEAN"},
+            "head_number": {"type": "STRING"},  # رقم يظهر فوق راس الشخصية (أرقام إنجليزية فقط) أو ""
         },
         "required": ["name", "position", "action", "emotion", "talking"],
     }
@@ -112,6 +113,35 @@ def get_response_schema() -> dict:
     }
 
 
+_DIGIT_MAP = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
+
+
+def _clean_head_number(v) -> str:
+    """رقم فوق الراس: أرقام إنجليزية فقط (يحوّل الأرقام العربية/الفارسية)، بحد أقصى 12 رقم."""
+    return re.sub(r"\D", "", str(v or "").translate(_DIGIT_MAP))[:12]
+
+
+_NUM_WORD = r"(?:ارقام|أرقام|الارقام|الأرقام|رقم|الرقم|numbers?)"
+_HEAD_WORD = r"(?:فوق|على|أعلى|اعلى|above)\s*(?:ال)?(?:راس|رأس|دماغ|رؤوس|روس|head)"
+
+
+def head_numbers_enabled(topic: str) -> bool:
+    """
+    الأرقام فوق الرؤوس مش بتظهر إلا في الحلقة اللي فكرتها بتطلبها صراحة
+    (مثلاً: "كل واحد بيظهر فوق دماغه رقم"). HEAD_NUMBERS=never لإيقافها دايماً، always لتفعيلها دايماً.
+    """
+    mode = os.environ.get("HEAD_NUMBERS", "auto").strip().lower()
+    if mode in ("never", "off", "false", "0"):
+        return False
+    if mode in ("always", "on", "true", "1"):
+        return True
+    t = topic or ""
+    return bool(
+        re.search(_NUM_WORD + r".{0,60}" + _HEAD_WORD, t, re.S)
+        or re.search(_HEAD_WORD + r".{0,60}" + _NUM_WORD, t, re.S)
+    )
+
+
 def get_outline_schema() -> dict:
     return {
         "type": "OBJECT",
@@ -120,7 +150,8 @@ def get_outline_schema() -> dict:
             "logline": {"type": "STRING"},
             "setting": {"type": "STRING"},
             "characters": {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {
-                "name": {"type": "STRING"}, "role": {"type": "STRING"}}, "required": ["name", "role"]}},
+                "name": {"type": "STRING"}, "role": {"type": "STRING"}, "number": {"type": "STRING"}},
+                "required": ["name", "role"]}},
             "twist": {"type": "STRING"},
             "clues": {"type": "ARRAY", "items": {"type": "STRING"}},
             "parts": {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {
@@ -269,16 +300,20 @@ def diversify_scenes(scenes: list[dict]) -> None:
 
 def diversify_backgrounds(scenes: list[dict], available_bgs: set[str]) -> None:
     """
-    يوزّع الخلفيات على القصة كلها:
+    يصحّح الخلفيات من غير ما يغيّر خلفية مناسبة للمشهد:
       • أي خلفية مش موجودة فعلاً على السيرفر (Gemini اخترعها) تتبدّل بأقرب خلفية متاحة.
-      • نفس الخلفية أكتر من 3 مشاهد ورا بعض → تتبدّل.
-      • خلفية واحدة ما تاخدش أكتر من ~12% من القصة → الزيادة تتبدّل.
+      • نفس الخلفية أكتر من BG_MAX_RUN (افتراضي 8) مشاهد ورا بعض → تتبدّل (تكرار مبالغ فيه بس).
+      • سقف النسبة (BG_MAX_SHARE) متوقف افتراضياً.
     البديل بيتختار الأقرب في الاسم (كلمات مشتركة) ثم الأقل استخداماً ثم الأقدم استخداماً.
     """
     pool = sorted(b for b in available_bgs if countdown_enabled() or b not in _SPECIAL_BGS)
     if len(pool) < 3:
         return
-    cap = max(4, math.ceil(len(scenes) * 0.12))
+    # الحد الأقصى للمشاهد المتتالية بنفس الخلفية (المشهد ممكن يفضل في نفس المكان فعلاً) — BG_MAX_RUN
+    max_run = max(2, int(os.environ.get("BG_MAX_RUN", "8")))
+    # سقف نسبة خلفية واحدة من القصة (متوقف افتراضياً عشان ما نغيّرش خلفية مناسبة) — BG_MAX_SHARE مثلاً 0.2
+    share = float(os.environ.get("BG_MAX_SHARE", "0") or 0)
+    cap = max(4, math.ceil(len(scenes) * share)) if share > 0 else 10 ** 6
     counts: Counter = Counter()
     last_used: dict[str, int] = {}
     run_bg, run_len = None, 0
@@ -290,7 +325,7 @@ def diversify_backgrounds(scenes: list[dict], available_bgs: set[str]) -> None:
         bg = sc.get("background")
         is_special = bg in _SPECIAL_BGS and countdown_enabled()
         invalid = bg not in available_bgs or (bg in _SPECIAL_BGS and not countdown_enabled())
-        too_long = bg == run_bg and run_len >= 3
+        too_long = bg == run_bg and run_len >= max_run
         too_many = counts[bg] >= cap
         if not is_special and (invalid or too_long or too_many):
             want = tokens(bg or "")
@@ -306,6 +341,44 @@ def diversify_backgrounds(scenes: list[dict], available_bgs: set[str]) -> None:
         run_bg = bg
 
 
+def fill_cast(scenes: list[dict]) -> None:
+    """
+    لو شخصية واحدة ظاهرة 3 مشاهد ورا بعض، نضيف شخصية تانية ظهرت في آخر 8 مشاهد (فالسياق مناسب)
+    واقفة بتتفاعل في مكان فاضي، عشان الحلقة ما تبقاش بطل لوحده. الحد الأقصى 3 شخصيات في المشهد.
+    FILL_CAST=false لإيقافها.
+    """
+    if os.environ.get("FILL_CAST", "true").strip().lower() in ("0", "false", "off", "no"):
+        return
+    spots = ["left", "center", "right"]
+    solo_run = 0
+    for i, sc in enumerate(scenes):
+        chars = sc.get("characters") or []
+        if len(chars) >= 2:
+            solo_run = 0
+            continue
+        solo_run = solo_run + 1 if len(chars) == 1 else 0
+        if len(chars) != 1 or solo_run < 3:
+            continue
+        here = chars[0].get("name")
+        recent: list[str] = []
+        for prev in reversed(scenes[max(0, i - 8):i]):
+            for c in prev.get("characters") or []:
+                n = c.get("name")
+                if n and n != here and n not in recent:
+                    recent.append(n)
+        if not recent:
+            continue
+        taken = {chars[0].get("position")}
+        free = next((p for p in spots if p not in taken and p != "left_to_center"), None)
+        if free is None or chars[0].get("action") == "walk":
+            continue
+        chars.append({"name": recent[0], "position": free, "action": "idle",
+                      "emotion": "shock" if chars[0].get("emotion") in ("talk", "angry") else "neutral",
+                      "talking": False, "head_number": ""})
+        sc["characters"] = chars
+        solo_run = 0
+
+
 def finalize_scenes(scenes: list[dict], assets_dir: str | None = None) -> list[dict]:
     """نقطة دخول واحدة: تنضيف نهائي لكل مشاهد الحلقة (آمن لو اتنادى أكتر من مرة)."""
     assets_dir = assets_dir or os.environ.get("ASSETS_DIR", "assets")
@@ -314,6 +387,7 @@ def finalize_scenes(scenes: list[dict], assets_dir: str | None = None) -> list[d
         sc["on_screen_text"] = _clean_caption(sc.get("on_screen_text", ""))
     fix_scene_consistency(scenes, set(avail["backgrounds"]), set(avail["sfx"]), len(avail["characters"]))
     diversify_backgrounds(scenes, set(avail["backgrounds"]))
+    fill_cast(scenes)
     diversify_scenes(scenes)
     normalize_countdowns(scenes)
     return scenes
@@ -344,8 +418,13 @@ def generate_outline(
     client = genai.Client(api_key=api_key)
     avail = scan_assets(assets_dir)
     chars = ", ".join(avail["characters"]) or "hero"
-    one_char = len(avail["characters"]) <= 1
 
+    numbers_rule_outline = (
+        "7. هذه الحلقة فيها أرقام فوق رؤوس الشخصيات: حدّد لكل شخصية رقمها في حقل number (أرقام إنجليزية 0-9 فقط، مثل 12578486)، "
+        "واجعل لهذه الأرقام معنى ودور واضح في الحبكة (ماذا تعني؟ من يملك أعلى رقم؟ ماذا يحدث عند تغيّره؟)."
+        if head_numbers_enabled(topic)
+        else "7. لا تستخدم أرقاماً فوق رؤوس الشخصيات (اترك number فاضياً)."
+    )
     system_instruction = f"""
 أنت كاتب قصص محترف لحلقات كرتون طويلة بأسلوب الحكايات المشوّقة. مهمتك كتابة "خطة قصة" كاملة قبل كتابة المشاهد.
 
@@ -354,9 +433,12 @@ def generate_outline(
 2. مفاجأة (twist) حقيقية ومنطقية، ولازم تكون ممهَّد لها بتلميحات (clues) صغيرة موزعة على الأجزاء الأولى، عشان لما تتكشف المشاهد يقول "آه كان واضح!".
 3. كل جزء له هدف واضح و5 إلى 8 أحداث محددة ومتتالية (key_events) كل حدث مختلف تماماً عن الباقي وبيقدّم حاجة جديدة. ممنوع تكرار نفس الفكرة بين الأجزاء.
 4. الجزء الأخير: يحل الصراع الأساسي بالكامل، يكشف المفاجأة ويربطها بالتلميحات، يوضح عواقبها على البطل، وينتهي بخاتمة مؤثرة ودرس/معنى واضح (moral). ممنوع نهاية مبتورة أو مفتوحة أو سؤال من غير إجابة.
-5. الشخصيات اللي تظهر على الشاشة محدودة بالأصول المتاحة: {chars}.
-   {"عندنا شخصية واحدة بس على الشاشة (البطل)، فاحكِ القصة من منظوره، واللي حواليه (أم، مدير، غريب...) بيظهروا في الحكي والحوار المنقول بالتعليق مش كشخصيات مرسومة." if one_char else "وزّع الأدوار على الشخصيات المتاحة بس."}
+5. الشخصيات (طاقم حقيقي): اختر من 4 إلى 7 شخصيات لها أدوار مؤثرة في الحبكة (البطل + خصم/شخصية غامضة + 2-4 شخصيات مساعدة أو مرتبطة بالحل).
+   - الشخصيات الجاهزة بصورها على السيرفر: {chars}. استخدمها كلها في الأدوار الأهم.
+   - لو محتاج أكتر، اخترع شخصيات ثانوية بأسماء إنجليزية واضحة snake_case (mother, boss, doctor, neighbor, stranger...)، والبوت بيرسمها تلقائياً.
+   - كل شخصية لازم تظهر في 3 مشاهد على الأقل، وفي كل حدث من key_events اذكر مين الحاضرين فيه بين قوسين، وخلّي أغلب الأحداث فيها شخصيتين أو تلاتة (حوار، مواجهة، رد فعل) مش البطل لوحده.
 6. أسماء الشخصيات (name) إنجليزية snake_case. اكتب الخطة بالعربية البسيطة (القيم النصية).
+{numbers_rule_outline}
 """
     prompt = f"""
 فكرة القصة: {topic}
@@ -390,7 +472,9 @@ def _outline_text(outline: dict | None, part_number: int, total_parts: int) -> s
         f"عنوان القصة: {outline.get('title', '')}",
         f"الفكرة: {outline.get('logline', '')}",
         f"المكان والزمان: {outline.get('setting', '')}",
-        "الشخصيات: " + "، ".join(f"{c.get('name')} ({c.get('role')})" for c in outline.get("characters", [])),
+        "الشخصيات: " + "، ".join(
+            f"{c.get('name')} ({c.get('role')})" + (f" [الرقم فوق راسه: {c.get('number')}]" if c.get("number") else "")
+            for c in outline.get("characters", [])),
         f"المفاجأة الكبرى (تُكشف في الجزء الأخير): {outline.get('twist', '')}",
         "تلميحات لازم تتزرع قبل الكشف: " + " | ".join(outline.get("clues", [])),
     ]
@@ -417,6 +501,7 @@ def generate_story_part(
     outline: dict | None = None,
     previous_tail: list[str] | None = None,
     background_usage: dict | None = None,
+    character_usage: dict | None = None,
 ) -> dict:
     api_key = os.environ.get("GEMINI_API_KEY")
     if not api_key:
@@ -428,7 +513,14 @@ def generate_story_part(
 
     # الأصول المتاحة (الأسماء لازم تطابق الملفات الموجودة على السيرفر)
     avail = scan_assets(assets_dir)
-    chars = sorted(set(known_characters or []) | set(avail["characters"]))
+    outline_chars = [c.get("name") for c in (outline or {}).get("characters", []) if c.get("name")]
+    chars = sorted(set(known_characters or []) | set(avail["characters"]) | set(outline_chars))
+    cusage = Counter(character_usage or {})
+    least = [c for c in chars if cusage[c] == 0] if cusage else []
+    char_block = (
+        (f"ظهور الشخصيات لحد دلوقتي: {', '.join(f'{c} ({cusage[c]})' for c in chars)}\n" if cusage else "")
+        + (f"لسه ما ظهرتش: {', '.join(least)} — أدخلها في المشاهد المناسبة.\n" if least else "")
+    )
     server_bgs = [b for b in avail["backgrounds"] if countdown_enabled() or b not in _SPECIAL_BGS]
     bgs = server_bgs or sorted(set(known_backgrounds or []))
     sfx_available = avail["sfx"]
@@ -442,6 +534,14 @@ def generate_story_part(
         + (f"لسه ما اتستخدمتش (فضّلها لو مناسبة للمشهد): {', '.join(unused[:60])}\n" if unused and usage else "")
     ) if bgs else "لا توجد خلفيات متاحة — اختر أسماء وصفية بصيغة bg_xxx.\n"
 
+    use_numbers = head_numbers_enabled(topic)
+    numbers_rule = (
+        "16. أرقام فوق الرؤوس (`head_number`): هذه الحلقة فيها أرقام بتظهر فوق راس كل شخصية. اكتب لكل شخصية في كل مشهد رقمها في "
+        "`head_number` بأرقام إنجليزية فقط (0-9) مثل 12578486، وخلّي رقم كل شخصية ثابت في المشاهد إلا لو القصة بتغيّره "
+        "(غيّره وقت الحدث نفسه). ممكن تكرر نفس الشخصية المتاحة في أكتر من مكان في المشهد بأرقام مختلفة لتمثيل ناس كتير."
+        if use_numbers
+        else "16. لا تكتب `head_number` أبداً (اتركه \"\" في كل الشخصيات): الحلقة دي من غير أرقام فوق الرؤوس."
+    )
     system_instruction = f"""
 أنت كاتب سيناريو محترف لحلقات كرتون طويلة على يوتيوب بأسلوب الحكايات المشوّقة والمفارقات (Storytime & Twists).
 هدفك قصة مفهومة وممتعة ومترابطة من أول مشهد لآخر مشهد، مش مشاهد متفرقة. كل مشهد تقريباً 5 إلى 10 ثواني كلام (12 إلى 28 كلمة).
@@ -461,14 +561,15 @@ def generate_story_part(
    - action: {ALLOWED_ACTIONS}
    - camera: {ALLOWED_CAMERAS}
    - position: {ALLOWED_POSITIONS}
-9. الخلفية (background): اختر من قائمة الخلفيات المتاحة فقط (نفس الاسم بالظبط) الأنسب لمكان وأحداث المشهد. نوّع بقدر الإمكان واستخدم أكبر عدد من الخلفيات المختلفة عبر القصة؛ لا تستخدم نفس الخلفية في أكتر من 3 مشاهد ورا بعض، وفضّل الخلفيات اللي لسه ما اتستخدمتش. غيّر المكان كلما تغيّر موقع الحدث.
+9. الخلفية (background): اختر من قائمة الخلفيات المتاحة فقط (نفس الاسم بالظبط) الأنسب لمكان وأحداث المشهد. لو الأحداث مستمرة في نفس المكان استخدم نفس الخلفية بشكل طبيعي (ما تغيّرهاش عشوائياً)، وغيّرها فقط لما يتغيّر مكان الحدث. لما تختار مكان جديد، فضّل الخلفيات اللي لسه ما اتستخدمتش وقلّل من الأكثر استخداماً.
 10. `on_screen_text` نص قصير جداً (كلمتين إلى 6) أو فارغ "". لازم يوصف حاجة تظهر فعلاً بالأصول المتاحة. لا تذكر أقنعة/وحوش/حشود ما عندنا لها أصل. ممنوع كتابة أوقات أو عدّاد أو "الوقت ينفد" في on_screen_text.
-11. أسماء الشخصيات (`name`): إنجليزية snake_case، ثابتة طوال القصة، من 1 إلى 3 شخصيات في المشهد، من الشخصيات المتاحة فقط.
+11. الشخصيات (`characters`): أسماء إنجليزية snake_case ثابتة طوال القصة. نوّع الطاقم: أغلب المشاهد (على الأقل ثلثين الحلقة) فيها شخصيتين أو تلاتة (الحد الأقصى 3)، خصوصاً الحوار والمواجهات ولقطات رد الفعل (شخصية بتتكلم وشخصية بتتفاعل). البطل ما يظهرش لوحده أكتر من مشهدين ورا بعض إلا لو القصة بتتطلب عزلة. استخدم شخصيات الخطة وشخصيات الحلقة السابقة، ولو لازم شخصية جديدة اخترع اسم واضح (mother, boss, doctor...) والبوت بيرسمها. وزّع الظهور: فضّل الشخصيات الأقل ظهوراً لحد دلوقتي.
 12. `sfx`: اختر من قائمة المؤثرات المتاحة فقط أو اتركه "" لو مفيش مناسب. `duration_hint` بالثواني من 4 إلى 10.
 13. ممنوع كلمة "يتبع" أو "نهاية الجزء" أو أي علامة استكمال في أي حقل. الفيديو قطعة واحدة متصلة.
 14. {_dialect_rule()}
 15. نوّع `camera` و`position` و`emotion` مع تصاعد الأحداث ولا تكرر نفس الاختيار أكتر من مشهدين ورا بعض.
-16. حقل `summary`: ملخص من 3 إلى 5 جمل لأهم الأحداث اللي حصلت في هذا الجزء بالترتيب (مش وصف مشاهد) عشان الجزء اللي بعده يكمّل منها بدون تكرار.
+{numbers_rule}
+17. حقل `summary`: ملخص من 3 إلى 5 جمل لأهم الأحداث اللي حصلت في هذا الجزء بالترتيب (مش وصف مشاهد) عشان الجزء اللي بعده يكمّل منها بدون تكرار.
 """
 
     if part_number == total_parts:
@@ -502,7 +603,8 @@ def generate_story_part(
 {previous_summary if previous_summary else "بداية القصة."}
 {("آخر تعليقات في الجزء السابق (كمّل بعدها مباشرة):\n" + tail) if tail else ""}
 
-الشخصيات المتاحة (استخدم نفس الأسماء): {', '.join(chars) or 'اختر أنت'}
+الشخصيات المعروفة (استخدم نفس الأسماء): {', '.join(chars) or 'اختر أنت'}
+{char_block}
 {bg_block}المؤثرات الصوتية المتاحة: {', '.join(sfx_available) or 'لا يوجد (اترك sfx فارغاً)'}
 
 {opening_rule}
@@ -553,5 +655,6 @@ def generate_story_part(
                 ch["position"] = "center"
             ch["name"] = safe_name(ch.get("name") or "") or "hero"
             ch["talking"] = bool(ch.get("talking"))
+            ch["head_number"] = _clean_head_number(ch.get("head_number")) if use_numbers else ""
 
     return data
