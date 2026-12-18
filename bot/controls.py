@@ -28,6 +28,11 @@ from pipeline.story_pipeline import run_cartoon_episode_pipeline
 ASSETS_DIR = os.getenv("ASSETS_DIR", "assets")
 ADMIN_IDS = {int(x) for x in os.getenv("ADMIN_IDS", "").replace(" ", "").split(",") if x.isdigit()}
 STOP_BTN = InlineKeyboardButton("⏹ إيقاف الفيديو", callback_data="stop_job")
+RECOVER_KB = InlineKeyboardMarkup([
+    [InlineKeyboardButton("▶️ استكمال الحلقة", callback_data="do_continue")],
+    [InlineKeyboardButton("📤 ابعت الفيديو المجمع", callback_data="do_sendlast")],
+])
+SENDLAST_KB = InlineKeyboardMarkup([[InlineKeyboardButton("📤 ابعت الفيديو المجمع", callback_data="do_sendlast")]])
 PAUSE_KB = InlineKeyboardMarkup([[InlineKeyboardButton("⏸ إيقاف مؤقت", callback_data="pause_job"), STOP_BTN]])
 RESUME_KB = InlineKeyboardMarkup([[InlineKeyboardButton("▶️ استئناف", callback_data="resume_job"), STOP_BTN]])
 
@@ -100,14 +105,14 @@ class JobManager:
 
     async def start(self, update: Update, topic: str, vault=None, **pipeline_kwargs):
         if self.busy:
-            await update.message.reply_text(f"⏳ فيه فيديو شغال دلوقتي: {self.topic}", reply_markup=self._kb())
+            await update.effective_message.reply_text(f"⏳ فيه فيديو شغال دلوقتي: {self.topic}", reply_markup=self._kb())
             return
         self.topic, self.started = topic, time.monotonic()
         if update.effective_chat:
             save_job_state(update.effective_chat.id, topic, pipeline_kwargs)
         self.cancel_event = threading.Event()
         self.pause_event = threading.Event()
-        status = await update.message.reply_text(f"🚀 بدأت إنتاج: {topic}", reply_markup=self._kb())
+        status = await update.effective_message.reply_text(f"🚀 بدأت إنتاج: {topic}", reply_markup=self._kb())
         self.task = asyncio.create_task(
             self._runner(update, status, topic, vault, pipeline_kwargs), name="video_job"
         )
@@ -139,17 +144,17 @@ class JobManager:
                 try:
                     with open(part, "rb") as f:
                         if len(parts) == 1:
-                            await update.message.reply_video(
+                            await update.effective_message.reply_video(
                                 f, caption=cap, supports_streaming=True,
                                 read_timeout=300, write_timeout=300, connect_timeout=30)
                         else:  # أجزاء: كـ ملفات عشان تتحمّل بجودتها الأصلية وتتدمج بعدين
-                            await update.message.reply_document(
+                            await update.effective_message.reply_document(
                                 f, caption=cap, read_timeout=300, write_timeout=300, connect_timeout=30)
                     sent += 1
                 except Exception as e:  # noqa: BLE001
-                    await update.message.reply_text(f"⚠️ تعذّر إرسال الجزء {n}: {str(e)[:150]}")
+                    await update.effective_message.reply_text(f"⚠️ تعذّر إرسال الجزء {n}: {str(e)[:150]}")
             if len(parts) > 1 and sent:
-                await update.message.reply_text(
+                await update.effective_message.reply_text(
                     "🧩 الفيديو اتقسّم بسبب حد تليجرام (50MB). لدمج الأجزاء بدون فقد جودة:\n"
                     "ffmpeg -f concat -safe 0 -i list.txt -c copy full.mp4\n"
                     "(list.txt فيه سطر `file 'اسم_الجزء.mp4'` لكل جزء بالترتيب)")
@@ -166,7 +171,7 @@ class JobManager:
                 pass
         except Exception as e:  # noqa: BLE001
             try:
-                await status.edit_text(f"❌ فشل الإنتاج: {str(e)[:300]}")
+                await status.edit_text(f"❌ فشل الإنتاج: {str(e)[:300]}", reply_markup=RECOVER_KB if load_job_state() else None)
             except Exception:  # noqa: BLE001
                 pass
 
@@ -208,14 +213,14 @@ class JobManager:
         if not is_admin(update):
             return
         ok = self.pause()
-        await update.message.reply_text(
+        await update.effective_message.reply_text(
             "⏸ هيقف مؤقتاً عند أقرب نقطة. /resume للاستئناف." if ok
             else ("الفيديو واقف مؤقتاً بالفعل." if self.paused else "مفيش فيديو شغال دلوقتي."))
 
     async def on_resume_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not is_admin(update):
             return
-        await update.message.reply_text("▶️ تم الاستئناف." if self.resume() else "مفيش فيديو واقف مؤقتاً.")
+        await update.effective_message.reply_text("▶️ تم الاستئناف." if self.resume() else "مفيش فيديو واقف مؤقتاً.")
 
     async def on_stop_button(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         q = update.callback_query
@@ -227,7 +232,7 @@ class JobManager:
     async def on_stop_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not is_admin(update):
             return
-        await update.message.reply_text("⏹ جاري الإيقاف..." if self.stop() else "مفيش فيديو شغال دلوقتي.")
+        await update.effective_message.reply_text("⏹ جاري الإيقاف..." if self.stop() else "مفيش فيديو شغال دلوقتي.")
 
 
 # ============================================================ الأصول
@@ -272,7 +277,7 @@ async def cmd_assets(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     a = scan_assets(ASSETS_DIR)
     chars = "\n".join(f"  • {n}: {', '.join(e) or '—'}" for n, e in a["characters"].items()) or "  —"
-    await update.message.reply_text(
+    await update.effective_message.reply_text(
         f"🖼 خلفيات ({len(a['backgrounds'])}): {', '.join(a['backgrounds']) or '—'}\n\n"
         f"🧍 شخصيات ({len(a['characters'])}):\n{chars}\n\n"
         f"🔊 مؤثرات ({len(a['sfx'])}): {', '.join(a['sfx']) or '—'}\n\n" + HELP_ASSETS,
@@ -285,12 +290,12 @@ async def cmd_delasset(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     args = context.args or []
     if len(args) < 2 or args[0].lower() not in KINDS:
-        await update.message.reply_text("الاستخدام: /delasset bg forest  |  char hero  |  char hero shock  |  sfx boom")
+        await update.effective_message.reply_text("الاستخدام: /delasset bg forest  |  char hero  |  char hero shock  |  sfx boom")
         return
     kind, name = KINDS[args[0].lower()], safe_name(args[1])
     emotion = safe_name(args[2]) if len(args) > 2 else ""
     ok = bool(name) and delete_asset(ASSETS_DIR, kind, name, emotion or "")
-    await update.message.reply_text("🗑 اتحذف." if ok else "مش لاقي الأصل ده.")
+    await update.effective_message.reply_text("🗑 اتحذف." if ok else "مش لاقي الأصل ده.")
 
 
 # ============================================================ تسجيل في البوت
