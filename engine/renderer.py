@@ -265,6 +265,21 @@ def build_caption_overlay(text: str, canvas_w: int, canvas_h: int, assets_dir: s
 WALK_SECONDS = 2.5  # الدخول بالمشي بياخد ثواني ثابتة مش طول المشهد كله
 
 
+@lru_cache(maxsize=64)
+def _number_badge(text: str, font_px: int, assets_dir: str) -> Image.Image:
+    """شارة فيها رقم (أرقام إنجليزية) بتتحط فوق راس الشخصية."""
+    font = _get_font(assets_dir, font_px)
+    probe = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
+    l, t, r, b = probe.textbbox((0, 0), text, font=font, stroke_width=2)
+    pad = max(8, font_px // 3)
+    w, h = (r - l) + pad * 2, (b - t) + pad * 2
+    img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle((0, 0, w - 1, h - 1), radius=h // 3, fill=(15, 15, 20, 220), outline=(255, 215, 0, 255), width=3)
+    d.text((pad - l, pad - t), text, font=font, fill=(255, 215, 0, 255), stroke_width=2, stroke_fill=(0, 0, 0, 255))
+    return img
+
+
 def _fmt_mmss(seconds: int) -> str:
     seconds = max(0, int(seconds))
     return f"{seconds // 60:02d}:{seconds % 60:02d}"
@@ -360,9 +375,9 @@ def render_scene(
             bg_x = int(walk_p * max_dx * 0.6) if has_walk else max_dx // 2
             canvas = bg.crop((bg_x, bg_y, bg_x + w, bg_y + h))
 
-            if countdown:  # عدّاد حقيقي (بيزيد أو بينزل حسب from/to) (الخلفية نفسها من غير رقم)
+            if countdown:  # عدّاد حقيقي بينزل مع الوقت (الخلفية نفسها من غير رقم)
                 secs = int(round(countdown["from"] + (countdown["to"] - countdown["from"]) * progress))
-                ov, pos = _countdown_overlay(_fmt_mmss(secs), countdown["to"] < countdown["from"] and secs <= 60, w, h, assets_dir)
+                ov, pos = _countdown_overlay(_fmt_mmss(secs), secs <= 60, w, h, assets_dir)
                 canvas.paste(ov, pos, ov)
 
             for ch in characters:
@@ -384,6 +399,14 @@ def render_scene(
                     move_progress=walk_p if walking else None,
                 )
                 canvas.paste(sprite, (cx, cy), sprite)
+                head_num = str(ch.get("head_number") or "").strip()
+                if head_num:  # رقم فوق راس الشخصية (بيتحرك مع الـ sprite)
+                    badge = _number_badge(head_num, max(22, int(target_h * 0.12)), str(assets_dir))
+                    top = sprite.getchannel("A").getbbox()
+                    head_y = cy + (top[1] if top else 0)
+                    bx = cx + sprite.width // 2 - badge.width // 2
+                    by = max(4, head_y - badge.height - 6)
+                    canvas.paste(badge, (bx, by), badge)
 
             canvas = apply_camera(canvas, camera_mode, progress)
             if caption:
