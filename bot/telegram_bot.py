@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import os
 import re
@@ -38,7 +39,8 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "/video <فكرة القصة> — توليد حلقة كرتون طويلة\n"
         "/stop أو /cancel — إيقاف الفيديو الجاري\n"
         "/status — حالة السيرفر\n"
-        "/assets — عرض/رفع/حذف الأصول (خلفيات، شخصيات، مؤثرات)"
+        "/assets — عرض/رفع/حذف الأصول (خلفيات، شخصيات، مؤثرات)\n"
+        "/models — نماذج Gemini المتاحة لمفتاحك وترتيب التجربة"
     )
 
 
@@ -114,6 +116,31 @@ async def _video_flow(update: Update, topic: str) -> None:
         await safe_reply(update.message, "❌ فشل بدء الإنتاج:\n" + traceback.format_exc()[-800:])
 
 
+async def models_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_admin(update):
+        return
+    from engine.script_gen import list_all_models
+
+    await safe_reply(update.message, "🔎 بسأل Gemini عن النماذج المتاحة لمفتاحك...")
+    try:
+        info = await asyncio.to_thread(list_all_models)
+    except Exception as e:  # noqa: BLE001
+        log.exception("list models failed")
+        await safe_reply(update.message, f"❌ تعذّر جلب النماذج: {str(e)[:300]}")
+        return
+
+    order = "\n".join(f"{i}. {m}" for i, m in enumerate(info["order"], 1)) or "—"
+    await safe_reply(
+        update.message,
+        f"🎯 الأساسي (GEMINI_MODEL): {info['primary']}\n\n"
+        f"🔁 ترتيب التجربة:\n{order}\n\n"
+        f"📋 كل النماذج المتاحة ({len(info['all'])}):",
+    )
+    text = ", ".join(info["all"]) or "—"
+    for i in range(0, len(text), 3800):
+        await safe_reply(update.message, text[i:i + 3800])
+
+
 async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     log.error("Unhandled exception", exc_info=context.error)
     msg = getattr(update, "effective_message", None)
@@ -132,6 +159,7 @@ def main() -> None:
     app = Application.builder().token(token).build()
     app.add_handler(CommandHandler("start", start_cmd))
     app.add_handler(CommandHandler("status", status_cmd))
+    app.add_handler(CommandHandler("models", models_cmd))
     app.add_handler(CommandHandler("video", video_cmd))
     app.add_handler(MessageHandler(filters.TEXT & filters.Regex(_VIDEO_RE), video_text_fallback))
     app.add_error_handler(on_error)
