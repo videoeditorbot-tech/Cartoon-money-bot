@@ -58,7 +58,7 @@ async def run_cartoon_episode_pipeline(
     scenes_per_part: int = 22,
     assets_dir: str = "assets",
     work_dir: str = "temp",
-    voice: str = "ar-EG-SalmaNeural",
+    voice: str = "ar-EG-ShakirNeural",
     vault: TelegramVaultManager | None = None,
     archive_scenes_to_vault: bool = False,
     on_progress: Callable[[str], Awaitable[None]] | None = None,
