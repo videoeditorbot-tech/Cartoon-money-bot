@@ -1,5 +1,0 @@
-google-genai
-python-telegram-bot
-Pillow
-edge-tts
-ffmpeg
