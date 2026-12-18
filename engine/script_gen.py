@@ -1,6 +1,8 @@
 import json
+import math
 import os
 import re
+from collections import Counter
 
 from google import genai
 from google.genai import types
@@ -101,8 +103,34 @@ def get_response_schema() -> dict:
     }
     return {
         "type": "OBJECT",
-        "properties": {"title": {"type": "STRING"}, "scenes": {"type": "ARRAY", "items": scene}},
-        "required": ["title", "scenes"],
+        "properties": {
+            "title": {"type": "STRING"},
+            "summary": {"type": "STRING"},
+            "scenes": {"type": "ARRAY", "items": scene},
+        },
+        "required": ["title", "summary", "scenes"],
+    }
+
+
+def get_outline_schema() -> dict:
+    return {
+        "type": "OBJECT",
+        "properties": {
+            "title": {"type": "STRING"},
+            "logline": {"type": "STRING"},
+            "setting": {"type": "STRING"},
+            "characters": {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {
+                "name": {"type": "STRING"}, "role": {"type": "STRING"}}, "required": ["name", "role"]}},
+            "twist": {"type": "STRING"},
+            "clues": {"type": "ARRAY", "items": {"type": "STRING"}},
+            "parts": {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {
+                "part": {"type": "INTEGER"}, "goal": {"type": "STRING"},
+                "key_events": {"type": "ARRAY", "items": {"type": "STRING"}},
+                "end_state": {"type": "STRING"}}, "required": ["part", "goal", "key_events", "end_state"]}},
+            "ending": {"type": "STRING"},
+            "moral": {"type": "STRING"},
+        },
+        "required": ["title", "logline", "setting", "characters", "twist", "clues", "parts", "ending", "moral"],
     }
 
 
@@ -123,6 +151,7 @@ _SFX_KEYWORDS = [
     (re.compile(r"نبض"), ["heartbeat"]),
     (re.compile(r"الوقت\s+ينفد|الوقت\s+بينفد|عد[ّ]?اد|مؤقت"), ["tick_tock", "beep"]),
 ]
+_SPECIAL_BGS = {"bg_countdown"}  # خلفيات مش بتتوزّع عشوائياً (العدّاد بس)
 
 _AR_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")
 _WORD_NUMS = {"واحدة": 1, "واحد": 1, "اثنتين": 2, "ثلاث": 3, "ثلاثة": 3, "أربع": 4, "اربع": 4,
@@ -165,35 +194,30 @@ def _estimate_seconds(scene: dict) -> float:
     return min(max(est, 3.0), 14.0)
 
 
-def _countdown_up() -> bool:
-    """اتجاه العدّاد: COUNTDOWN_MODE=up (الافتراضي، بيزيد) أو down (بينزل). مصدر واحد للصوت والشاشة."""
-    return os.environ.get("COUNTDOWN_MODE", "up").strip().lower() != "down"
+def countdown_enabled() -> bool:
+    """العدّاد التنازلي مقفول افتراضياً (كان بيظهر كل ~10 ثواني ومزعج). فعّله بـ COUNTDOWN_ENABLED=true."""
+    return os.environ.get("COUNTDOWN_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on")
 
 
-def normalize_countdowns(scenes: list[dict], start_seconds: int | None = None, up: bool | None = None) -> None:
+def normalize_countdowns(scenes: list[dict], start_seconds: int | None = None) -> None:
     """
     كل مشهد خلفيته bg_countdown بياخد scene["countdown"] = {"from": s, "to": s}.
-    الوقت بيتحسب من زمن الفيديو الحقيقي: كل المشاهد (حتى اللي مش عدّاد) بتحرّك العدّاد،
-    فالرقم بيتغيّر عبر الحلقة كلها بدل ما يفضل ثابت جنب 5 دقايق.
-    الاتجاه من COUNTDOWN_MODE (up/down) ونفس الاتجاه بيتقال للـ AI في الـ prompt عشان الصوت يطابق الشاشة.
-    بيحترم أي وقت صريح مذكور في الكابشن (بيعيد ضبط الساعة عنده).
+    العدّاد بينزل باستمرار عبر الحلقة كلها (مش ثابت 05:00)، وبيحترم أي وقت صريح مذكور في الكابشن.
     """
-    up = _countdown_up() if up is None else up
-    default_start = 0 if up else 300
-    env_start = os.environ.get("COUNTDOWN_START")
-    cur = float(start_seconds if start_seconds is not None else (env_start if env_start not in (None, "") else default_start))
-    sign = 1 if up else -1
+    if not countdown_enabled():
+        for sc in scenes:
+            sc.pop("countdown", None)
+        return
+    cur = int(start_seconds if start_seconds is not None else os.environ.get("COUNTDOWN_START", "300"))
     for sc in scenes:
-        dur = _estimate_seconds(sc)
         if sc.get("background") != "bg_countdown":
             sc.pop("countdown", None)
-            cur = max(0.0, cur + sign * dur)   # الوقت بيعدّي حتى والمشهد مش عدّاد
             continue
         said = parse_time_phrase(sc.get("on_screen_text", ""))
         if said is not None:
-            cur = float(said)
-        nxt = max(0.0, cur + sign * dur)
-        sc["countdown"] = {"from": int(round(cur)), "to": int(round(nxt))}
+            cur = said
+        nxt = max(0, int(round(cur - _estimate_seconds(sc))))
+        sc["countdown"] = {"from": cur, "to": nxt}
         cur = nxt
         # الشخصية بتتحط على اليمين عشان ما تغطيش أرقام العدّاد اللي في نص الشاشة
         chars = sc.get("characters") or []
@@ -209,11 +233,9 @@ def fix_scene_consistency(scenes: list[dict], available_bgs: set[str], available
         # 1) كابشن بيدّعي حاجة مش ممكن نعرضها
         if cap and n_characters <= 1 and _UNSUPPORTED_VISUALS_RE.search(cap):
             sc["on_screen_text"] = cap = ""
-        # 2) الخلفية لازم تطابق الكابشن
-        if _BOX_RE.search(cap) and sc.get("background") not in {"bg_box_closeup", "bg_attic"} \
-                and "bg_box_closeup" in available_bgs:
-            sc["background"] = "bg_box_closeup"
-        elif (_TIME_RE.search(cap) or parse_time_phrase(cap) is not None) and "bg_countdown" in available_bgs and sc.get("background") != "bg_countdown":
+        # 2) الخلفية العدّادية بس لو العدّاد مفعّل (غير كده الخلفيات بتتوزّع في diversify_backgrounds)
+        if countdown_enabled() and (_TIME_RE.search(cap) or parse_time_phrase(cap) is not None) \
+                and "bg_countdown" in available_bgs and sc.get("background") != "bg_countdown":
             sc["background"] = "bg_countdown"
         # 3) صوت مذكور في الكابشن ومفيش مؤثر → حط مؤثر مناسب
         if cap and not sc.get("sfx"):
@@ -245,6 +267,45 @@ def diversify_scenes(scenes: list[dict]) -> None:
                 chars[0]["position"] = next(p for p in spots if p != prev_pos)
 
 
+def diversify_backgrounds(scenes: list[dict], available_bgs: set[str]) -> None:
+    """
+    يوزّع الخلفيات على القصة كلها:
+      • أي خلفية مش موجودة فعلاً على السيرفر (Gemini اخترعها) تتبدّل بأقرب خلفية متاحة.
+      • نفس الخلفية أكتر من 3 مشاهد ورا بعض → تتبدّل.
+      • خلفية واحدة ما تاخدش أكتر من ~12% من القصة → الزيادة تتبدّل.
+    البديل بيتختار الأقرب في الاسم (كلمات مشتركة) ثم الأقل استخداماً ثم الأقدم استخداماً.
+    """
+    pool = sorted(b for b in available_bgs if countdown_enabled() or b not in _SPECIAL_BGS)
+    if len(pool) < 3:
+        return
+    cap = max(4, math.ceil(len(scenes) * 0.12))
+    counts: Counter = Counter()
+    last_used: dict[str, int] = {}
+    run_bg, run_len = None, 0
+
+    def tokens(name: str) -> set[str]:
+        return {t for t in re.split(r"[_\-\s]+", (name or "").lower()) if t and t != "bg"}
+
+    for i, sc in enumerate(scenes):
+        bg = sc.get("background")
+        is_special = bg in _SPECIAL_BGS and countdown_enabled()
+        invalid = bg not in available_bgs or (bg in _SPECIAL_BGS and not countdown_enabled())
+        too_long = bg == run_bg and run_len >= 3
+        too_many = counts[bg] >= cap
+        if not is_special and (invalid or too_long or too_many):
+            want = tokens(bg or "")
+            cands = [b for b in pool if b != bg and b != run_bg and counts[b] < cap]  # ما نزحمش خلفية وصلت للحد
+            if not cands:
+                cands = [b for b in pool if b != bg and b != run_bg]
+            cands.sort(key=lambda b: (counts[b] >= cap - 1, -len(want & tokens(b)), counts[b], last_used.get(b, -1)))
+            if cands:
+                bg = sc["background"] = cands[0]
+        counts[bg] += 1
+        last_used[bg] = i
+        run_len = run_len + 1 if bg == run_bg else 1
+        run_bg = bg
+
+
 def finalize_scenes(scenes: list[dict], assets_dir: str | None = None) -> list[dict]:
     """نقطة دخول واحدة: تنضيف نهائي لكل مشاهد الحلقة (آمن لو اتنادى أكتر من مرة)."""
     assets_dir = assets_dir or os.environ.get("ASSETS_DIR", "assets")
@@ -252,9 +313,94 @@ def finalize_scenes(scenes: list[dict], assets_dir: str | None = None) -> list[d
     for sc in scenes:
         sc["on_screen_text"] = _clean_caption(sc.get("on_screen_text", ""))
     fix_scene_consistency(scenes, set(avail["backgrounds"]), set(avail["sfx"]), len(avail["characters"]))
+    diversify_backgrounds(scenes, set(avail["backgrounds"]))
     diversify_scenes(scenes)
     normalize_countdowns(scenes)
     return scenes
+
+
+def _dialect_rule() -> str:
+    return (
+        "اللهجة: الـ narration والـ on_screen_text بنفس اللهجة بالظبط، عامية مصرية بسيطة (بدون خلط مع فصحى ثقيلة)."
+        if os.environ.get("STORY_DIALECT", "egyptian").lower() != "msa"
+        else "اللهجة: الـ narration والـ on_screen_text بنفس المستوى، فصحى مبسطة (بدون كلمات عامية)."
+    )
+
+
+def generate_outline(
+    topic: str,
+    total_parts: int = 4,
+    scenes_per_part: int = 22,
+    model_name: str | None = None,
+    assets_dir: str | None = None,
+    attempt: int = 0,
+) -> dict:
+    """خطة القصة كاملة (بداية/عقدة/مفاجأة/نهاية) قبل كتابة المشاهد، عشان الأجزاء تكمّل بعض ومفيش تكرار."""
+    api_key = os.environ.get("GEMINI_API_KEY")
+    if not api_key:
+        raise ValueError("GEMINI_API_KEY غير مضبوط في متغيرات البيئة.")
+    model_name = model_name or pick_model(attempt)
+    assets_dir = assets_dir or os.environ.get("ASSETS_DIR", "assets")
+    client = genai.Client(api_key=api_key)
+    avail = scan_assets(assets_dir)
+    chars = ", ".join(avail["characters"]) or "hero"
+    one_char = len(avail["characters"]) <= 1
+
+    system_instruction = f"""
+أنت كاتب قصص محترف لحلقات كرتون طويلة بأسلوب الحكايات المشوّقة. مهمتك كتابة "خطة قصة" كاملة قبل كتابة المشاهد.
+
+شروط الخطة:
+1. قصة واحدة متماسكة بخط زمني واضح: بطل، مكان وزمان، مشكلة أو لغز واضح من البداية، تصاعد في التوتر، ذروة، حل.
+2. مفاجأة (twist) حقيقية ومنطقية، ولازم تكون ممهَّد لها بتلميحات (clues) صغيرة موزعة على الأجزاء الأولى، عشان لما تتكشف المشاهد يقول "آه كان واضح!".
+3. كل جزء له هدف واضح و5 إلى 8 أحداث محددة ومتتالية (key_events) كل حدث مختلف تماماً عن الباقي وبيقدّم حاجة جديدة. ممنوع تكرار نفس الفكرة بين الأجزاء.
+4. الجزء الأخير: يحل الصراع الأساسي بالكامل، يكشف المفاجأة ويربطها بالتلميحات، يوضح عواقبها على البطل، وينتهي بخاتمة مؤثرة ودرس/معنى واضح (moral). ممنوع نهاية مبتورة أو مفتوحة أو سؤال من غير إجابة.
+5. الشخصيات اللي تظهر على الشاشة محدودة بالأصول المتاحة: {chars}.
+   {"عندنا شخصية واحدة بس على الشاشة (البطل)، فاحكِ القصة من منظوره، واللي حواليه (أم، مدير، غريب...) بيظهروا في الحكي والحوار المنقول بالتعليق مش كشخصيات مرسومة." if one_char else "وزّع الأدوار على الشخصيات المتاحة بس."}
+6. أسماء الشخصيات (name) إنجليزية snake_case. اكتب الخطة بالعربية البسيطة (القيم النصية).
+"""
+    prompt = f"""
+فكرة القصة: {topic}
+عدد الأجزاء: {total_parts} (كل جزء حوالي {scenes_per_part} مشهد، المشهد 5–10 ثواني).
+اكتب الخطة الكاملة. تأكد إن أحداث كل جزء بتكمّل اللي قبله وبتمهّد لللي بعده، وإن آخر جزء بيقفل القصة بنهاية مرضية.
+"""
+    response = client.models.generate_content(
+        model=model_name,
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            system_instruction=system_instruction,
+            response_mime_type="application/json",
+            response_schema=get_outline_schema(),
+            temperature=0.9,
+            **_thinking_off(model_name),
+        ),
+    )
+    if not response.text:
+        raise ValueError("Gemini رجّع رد فاضي لخطة القصة.")
+    data = json.loads(response.text)
+    if not data.get("parts"):
+        raise ValueError("خطة القصة بدون أجزاء.")
+    return data
+
+
+def _outline_text(outline: dict | None, part_number: int, total_parts: int) -> str:
+    if not outline:
+        return "لا توجد خطة مسبقة: ابنِ قصة متماسكة بنفسك (بداية واضحة، تصاعد، مفاجأة ممهَّد لها، ونهاية مرضية)."
+    mine = next((p for p in outline.get("parts", []) if p.get("part") == part_number), None)
+    lines = [
+        f"عنوان القصة: {outline.get('title', '')}",
+        f"الفكرة: {outline.get('logline', '')}",
+        f"المكان والزمان: {outline.get('setting', '')}",
+        "الشخصيات: " + "، ".join(f"{c.get('name')} ({c.get('role')})" for c in outline.get("characters", [])),
+        f"المفاجأة الكبرى (تُكشف في الجزء الأخير): {outline.get('twist', '')}",
+        "تلميحات لازم تتزرع قبل الكشف: " + " | ".join(outline.get("clues", [])),
+    ]
+    if mine:
+        lines.append(f"\n>>> خطة هذا الجزء ({part_number} من {total_parts}):\nهدف الجزء: {mine.get('goal', '')}\nالأحداث بالترتيب:")
+        lines += [f"  {i}. {e}" for i, e in enumerate(mine.get("key_events", []), 1)]
+        lines.append(f"حالة القصة في نهاية الجزء: {mine.get('end_state', '')}")
+    if part_number == total_parts:
+        lines.append(f"\nالنهاية المطلوبة: {outline.get('ending', '')}\nالمعنى/الدرس: {outline.get('moral', '')}")
+    return "\n".join(lines)
 
 
 def generate_story_part(
@@ -268,6 +414,9 @@ def generate_story_part(
     known_backgrounds: list[str] | None = None,
     assets_dir: str | None = None,
     attempt: int = 0,
+    outline: dict | None = None,
+    previous_tail: list[str] | None = None,
+    background_usage: dict | None = None,
 ) -> dict:
     api_key = os.environ.get("GEMINI_API_KEY")
     if not api_key:
@@ -277,63 +426,87 @@ def generate_story_part(
 
     client = genai.Client(api_key=api_key)
 
-    # الأصول المتاحة + اللي اتستخدم في الأجزاء السابقة (عشان الأسماء تفضل ثابتة)
+    # الأصول المتاحة (الأسماء لازم تطابق الملفات الموجودة على السيرفر)
     avail = scan_assets(assets_dir)
     chars = sorted(set(known_characters or []) | set(avail["characters"]))
-    bgs = sorted(set(known_backgrounds or []) | set(avail["backgrounds"]))
+    server_bgs = [b for b in avail["backgrounds"] if countdown_enabled() or b not in _SPECIAL_BGS]
+    bgs = server_bgs or sorted(set(known_backgrounds or []))
     sfx_available = avail["sfx"]
 
-    dialect_rule = (
-        "اللهجة: الـ narration والـ on_screen_text بنفس اللهجة بالظبط، عامية مصرية بسيطة (بدون خلط مع فصحى ثقيلة)."
-        if os.environ.get("STORY_DIALECT", "egyptian").lower() != "msa"
-        else "اللهجة: الـ narration والـ on_screen_text بنفس المستوى، فصحى مبسطة (بدون كلمات عامية)."
-    )
-
-    if _countdown_up():
-        time_rule = ("لا تكتب وقتاً محدداً في `on_screen_text` إلا في مشهد عدّاد. العدّاد على الشاشة **بيزيد** مع الوقت (يبدأ من 00:00 ويطلع)، "
-                     "فأي كلام في narration عن العدّاد أو الرقم لازم يقول إنه بيزيد/بيطلع، ولا تقل إنه بينزل أو بيقل أو باقي كذا.")
-    else:
-        time_rule = ("لا تكتب وقتاً محدداً في `on_screen_text` إلا في مشهد عدّاد، والأوقات لازم تنزل بالترتيب (5 دقائق ثم أقل). "
-                     "العدّاد على الشاشة **بينزل** مع الوقت، فأي كلام في narration عن العدّاد لازم يقول إنه بينزل/بيقل، ولا تقل إنه بيزيد.")
+    usage = Counter(background_usage or {})
+    most_used = [f"{b} ({n})" for b, n in usage.most_common(8)]
+    unused = [b for b in bgs if usage[b] == 0]
+    bg_block = (
+        f"الخلفيات المتاحة على السيرفر ({len(bgs)}): {', '.join(bgs)}\n"
+        + (f"الأكثر استخداماً لحد دلوقتي (قلّل منها): {', '.join(most_used)}\n" if most_used else "")
+        + (f"لسه ما اتستخدمتش (فضّلها لو مناسبة للمشهد): {', '.join(unused[:60])}\n" if unused and usage else "")
+    ) if bgs else "لا توجد خلفيات متاحة — اختر أسماء وصفية بصيغة bg_xxx.\n"
 
     system_instruction = f"""
-أنت كاتب سيناريو لفيديوهات كرتون طويلة على يوتيوب بأسلوب القصص الحياتية والمفارقات والمفاجآت (Storytime & Twists).
-مهمتك إخراج سيناريو مقسّم لمشاهد قصيرة (كل مشهد تقريباً 5 إلى 10 ثواني من الكلام، أي 12 إلى 28 كلمة).
+أنت كاتب سيناريو محترف لحلقات كرتون طويلة على يوتيوب بأسلوب الحكايات المشوّقة والمفارقات (Storytime & Twists).
+هدفك قصة مفهومة وممتعة ومترابطة من أول مشهد لآخر مشهد، مش مشاهد متفرقة. كل مشهد تقريباً 5 إلى 10 ثواني كلام (12 إلى 28 كلمة).
 
-قواعد إلزامية:
-1. استخدم فقط هذه القيم في الحقول:
+== جودة القصة (الأهم) ==
+1. خط زمني واضح ومرتب. في أول 4 مشاهد من الجزء الأول لازم المشاهد يفهم: مين البطل، فين ومتى، وإيه المشكلة أو اللغز اللي القصة كلها بتتحرك حواليه.
+2. كل مشهد لازم يضيف حاجة جديدة: معلومة، قرار، اكتشاف، عقبة أو نتيجة. ممنوع مشهدين بنفس المعنى أو نفس الحدث أو نفس الجملة بصياغة تانية. ممنوع الحشو (تأمل، تكرار وصف، "مش قادر أصدق").
+3. اتبع "خطة القصة" المرفقة: غطّي أحداث الجزء الحالي بالترتيب، ولا تحكي أحداث جزء تاني قبل ميعادها.
+4. اربط الأحداث بسبب ونتيجة، واشرح بجملة قصيرة ليه الشخصية بتتصرف كده، عشان أي حد يتابع من غير ما يتلخبط.
+5. لا تعد أي حدث وارد في "ملخص ما سبق". كمّل من بعد آخر حدث بالظبط، ولا تبدأ الجزء بإعادة تلخيص.
+6. أي مفاجأة لازم تتمهّد لها بتلميحات صغيرة قبلها، وتتكشف بوضوح بحيث الكل يفهم إزاي حصلت.
+7. اللغة: عربية طبيعية جذابة مناسبة للتعليق الصوتي، جمل قصيرة، ولا تبدأ مشاهد متتالية بنفس الكلمة.
+
+== قواعد تقنية إلزامية ==
+8. استخدم فقط هذه القيم:
    - emotion: {ALLOWED_EMOTIONS}
    - action: {ALLOWED_ACTIONS}
    - camera: {ALLOWED_CAMERAS}
    - position: {ALLOWED_POSITIONS}
-2. في الجزء الأول (part_number == 1): ابدأ بهوك قوي جداً ومثير للفضول في أول مشهدين بدون مقدمات مملة.
-3. اجعل ردود الفعل (`emotion` و `camera`) متغيرة ومتناسقة مع أحداث القصة وتصاعد التوتر والمفاجآت لتجنب الملل.
-4. `on_screen_text` يجب أن يكون نصاً قصيراً جداً (من كلمتين إلى 6 كلمات) أو فارغاً `""` إذا لم يكن هناك داعٍ.
-5. اللغة: عربية طبيعية جذابة مناسبة للتعليق الصوتي (حقل narration فقط). باقي الحقول بالإنجليزية.
-6. أسماء الشخصيات (`name`): إنجليزية snake_case بحروف صغيرة (مثل hero, mother, boss)، ثابتة طوال القصة، من 1 إلى 3 شخصيات في المشهد.
-7. أسماء الخلفيات (`background`): إنجليزية snake_case تبدأ بـ bg_ (مثل bg_room, bg_street_night). أعد استخدام نفس الخلفيات بين المشاهد ولا تتجاوز 8 خلفيات مختلفة في القصة كلها.
-8. `sfx`: اختر فقط من قائمة المؤثرات المتاحة، أو اتركه فارغاً "" إن لم يناسب أي منها.
-9. `duration_hint` بالثواني (من 4 إلى 10).
-10. ممنوع كتابة كلمة "يتبع" أو "نهاية الجزء" أو أي علامة استكمال في أي حقل. الفيديو النهائي قطعة واحدة متصلة.
-11. `on_screen_text` لازم يوصف شيئاً يظهر فعلاً على الشاشة بالأصول المتاحة فقط (الشخصيات والخلفيات المذكورة في الطلب).
-    لا تذكر أقنعة أو أشخاصاً أو وحوشاً أو أشياء ما عندنا لها أصل بصري. لو الحدث صوت (خطوات، ضحكة) اختر `sfx` مناسب له.
-12. الخلفية لازم تطابق نص الشاشة: الصندوق ← bg_box_closeup أو bg_attic، والعد التنازلي/الوقت ← bg_countdown (لو متاحة).
-    {time_rule}
-13. {dialect_rule}
-14. نوّع بين المشاهد: غيّر الخلفية كل 3 مشاهد على الأكثر، ولا تكرر نفس الجملة أو نفس رد الفعل أكتر من مشهدين ورا بعض،
-    وبدّل `camera` و`position` و`emotion` مع تصاعد الأحداث.
+9. الخلفية (background): اختر من قائمة الخلفيات المتاحة فقط (نفس الاسم بالظبط) الأنسب لمكان وأحداث المشهد. نوّع بقدر الإمكان واستخدم أكبر عدد من الخلفيات المختلفة عبر القصة؛ لا تستخدم نفس الخلفية في أكتر من 3 مشاهد ورا بعض، وفضّل الخلفيات اللي لسه ما اتستخدمتش. غيّر المكان كلما تغيّر موقع الحدث.
+10. `on_screen_text` نص قصير جداً (كلمتين إلى 6) أو فارغ "". لازم يوصف حاجة تظهر فعلاً بالأصول المتاحة. لا تذكر أقنعة/وحوش/حشود ما عندنا لها أصل. ممنوع كتابة أوقات أو عدّاد أو "الوقت ينفد" في on_screen_text.
+11. أسماء الشخصيات (`name`): إنجليزية snake_case، ثابتة طوال القصة، من 1 إلى 3 شخصيات في المشهد، من الشخصيات المتاحة فقط.
+12. `sfx`: اختر من قائمة المؤثرات المتاحة فقط أو اتركه "" لو مفيش مناسب. `duration_hint` بالثواني من 4 إلى 10.
+13. ممنوع كلمة "يتبع" أو "نهاية الجزء" أو أي علامة استكمال في أي حقل. الفيديو قطعة واحدة متصلة.
+14. {_dialect_rule()}
+15. نوّع `camera` و`position` و`emotion` مع تصاعد الأحداث ولا تكرر نفس الاختيار أكتر من مشهدين ورا بعض.
+16. حقل `summary`: ملخص من 3 إلى 5 جمل لأهم الأحداث اللي حصلت في هذا الجزء بالترتيب (مش وصف مشاهد) عشان الجزء اللي بعده يكمّل منها بدون تكرار.
 """
+
+    if part_number == total_parts:
+        ending_rule = (
+            "هذا هو الجزء الأخير ولازم يقفل القصة بنهاية قوية ومرضية:\n"
+            "- المشاهد الأخيرة (آخر 5 تقريباً): ذروة ← كشف المفاجأة بوضوح وربطها بالتلميحات اللي اتزرعت ← عواقب/حل للصراع الأساسي ← خاتمة مؤثرة.\n"
+            "- كل خيط اتفتح في القصة لازم يتقفل. ممنوع نهاية مبتورة أو سؤال من غير إجابة أو إنهاء مفاجئ.\n"
+            "- آخر مشهد: جملة ختامية لافتة تلخّص المعنى/الدرس، وبعدها توقف تماماً."
+        )
+    else:
+        ending_rule = (
+            "لا تنهِ القصة. اختم الجزء عند نقطة تحوّل مهمة تدفع للجزء التالي بشكل طبيعي، "
+            "بدون كلمة يتبع وبدون تلخيص ختامي، وبدون ما تكشف المفاجأة الكبرى بدري."
+        )
+    opening_rule = (
+        "هذا أول جزء: ابدأ بهوك قوي في أول مشهدين، ثم عرّف بالبطل والمكان والمشكلة بسرعة ووضوح."
+        if part_number == 1
+        else "هذا جزء من وسط/نهاية القصة: كمّل مباشرة من آخر حدث في ملخص ما سبق من غير مقدمات ولا إعادة."
+    )
+    tail = "\n".join(f"- {t}" for t in (previous_tail or [])[-3:])
 
     prompt = f"""
 الموضوع الأساسي: {topic}
 الجزء الحالي: {part_number} من {total_parts}
 عدد المشاهد المطلوبة في هذا الجزء: تقريباً {scenes_per_part} مشهد.
-ملخص ما سبق: {previous_summary if previous_summary else "بداية القصة."}
 
-الشخصيات المستخدمة/المتاحة (استخدم نفس الأسماء): {', '.join(chars) or 'لا يوجد بعد — اختر أنت'}
-الخلفيات المستخدمة/المتاحة (أعد استخدامها): {', '.join(bgs) or 'لا يوجد بعد — اختر أنت'}
-المؤثرات الصوتية المتاحة: {', '.join(sfx_available) or 'لا يوجد (اترك sfx فارغاً)'}
-{"هذا هو الجزء الأخير: اختم القصة بنهاية مرضية أو مفاجأة قوية (بدون كلمة يتبع)." if part_number == total_parts else "لا تنهِ القصة؛ اترك الأحداث مفتوحة للجزء التالي لكن بدون كتابة كلمة يتبع في أي مشهد، وأكمل الحدث بشكل طبيعي."}
+===== خطة القصة =====
+{_outline_text(outline, part_number, total_parts)}
+
+===== ملخص ما سبق (لا تكرر أي حدث منه) =====
+{previous_summary if previous_summary else "بداية القصة."}
+{("آخر تعليقات في الجزء السابق (كمّل بعدها مباشرة):\n" + tail) if tail else ""}
+
+الشخصيات المتاحة (استخدم نفس الأسماء): {', '.join(chars) or 'اختر أنت'}
+{bg_block}المؤثرات الصوتية المتاحة: {', '.join(sfx_available) or 'لا يوجد (اترك sfx فارغاً)'}
+
+{opening_rule}
+{ending_rule}
 """
 
     response = client.models.generate_content(
