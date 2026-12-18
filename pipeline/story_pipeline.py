@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Callable, Awaitable
 
 from engine.assets_manager import ensure_scene_assets
-from engine.script_gen import finalize_scenes, generate_story_part
+from engine.script_gen import finalize_scenes, generate_story_part, model_chain, classify_gemini_error
 from engine.voice_and_concat import generate_narration, concat_scene_videos, split_for_telegram
 from engine.renderer import render_scene
 from engine.compress import compress_video, LIMIT_MB
@@ -160,6 +160,7 @@ async def run_cartoon_episode_pipeline(
                     part_data = None
             if part_data is None:
                 await notify(f"✍️ جاري توليد سيناريو الجزء {part_num} من {total_parts}...")
+            chain, midx, fails = model_chain(), 0, 0
             for attempt in range(6 if part_data is None else 0):  # إعادة محاولة لأخطاء Gemini المؤقتة (503/429)
                 try:
                     part_data = await run_blocking(
@@ -172,16 +173,28 @@ async def run_cartoon_episode_pipeline(
                         known_characters=sorted({c.get("name") for s in all_scenes for c in s.get("characters", []) if c.get("name")}),
                         known_backgrounds=sorted({s.get("background") for s in all_scenes if s.get("background")}),
                         assets_dir=assets_dir,
+                        model_name=chain[midx],
                     )
                     break
                 except Exception as e:  # noqa: BLE001
                     last_err = e
-                    if attempt == 5:
+                    kind, why = classify_gemini_error(e)
+                    if kind == "fatal" or attempt == 5:
                         break
-                    wait = min(10 * 2 ** attempt, 90)  # 10, 20, 40, 80, 90 ثانية
+                    fails += 1
+                    if kind == "model" or fails >= 2:  # بدّل للموديل اللي بعده (لو فيه)
+                        if midx < len(chain) - 1:
+                            midx, fails = midx + 1, 0
+                    nxt = chain[midx]
+                    if kind == "model":
+                        wait = 1
+                    elif kind == "quick":
+                        wait = 3
+                    else:
+                        wait = min(10 * 2 ** attempt, 60)  # 10, 20, 40, 60...
                     await notify(
-                        f"⏳ Gemini مشغول (الجزء {part_num})، إعادة المحاولة بعد {wait}ث "
-                        f"({attempt + 2}/6)..."
+                        f"⏳ تعذّر توليد الجزء {part_num}: {why}\n"
+                        f"إعادة المحاولة بعد {wait}ث ({attempt + 2}/6) — الموديل: {nxt}"
                     )
                     await asyncio.sleep(wait)
             if part_data is None:
