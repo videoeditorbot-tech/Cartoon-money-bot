@@ -166,17 +166,28 @@ _SYSTEM_FONTS = [
 ]
 
 
-@lru_cache(maxsize=4)
+def _font_priority(p: Path) -> tuple:
+    n = p.name.lower()
+    # الخطوط العربية الأول (Cairo / Noto Arabic / Tajawal ...) وبعدها الباقي
+    arabic = any(k in n for k in ("cairo", "arabic", "tajawal", "almarai", "amiri", "kufi", "naskh"))
+    bold = "bold" in n
+    return (0 if arabic else 1, 0 if bold else 1, n)
+
+
+@lru_cache(maxsize=8)
 def _get_font(assets_dir: str, size: int):
-    """يفضّل أي خط في assets/fonts/ (ضع فيه خط عربي مثل Cairo أو Noto Sans Arabic)."""
+    """يفضّل أي خط عربي في assets/fonts/ (مثل Cairo-Bold.ttf)."""
     fonts_dir = Path(assets_dir) / "fonts"
     candidates: list[Path] = []
     if fonts_dir.exists():
-        candidates += sorted(fonts_dir.glob("*.ttf")) + sorted(fonts_dir.glob("*.otf"))
+        found = list(fonts_dir.glob("*.ttf")) + list(fonts_dir.glob("*.otf"))
+        candidates += sorted(found, key=_font_priority)
     candidates += [Path(p) for p in _SYSTEM_FONTS]
+    # لو بنشكّل العربي بنفسنا (reshaper+bidi) لازم نقفل محرك Raqm عشان ما يتعكسش النص مرتين
+    kwargs = {"layout_engine": ImageFont.Layout.BASIC} if _HAS_ARABIC and hasattr(ImageFont, "Layout") else {}
     for p in candidates:
         try:
-            return ImageFont.truetype(str(p), size)
+            return ImageFont.truetype(str(p), size, **kwargs)
         except Exception:  # noqa: BLE001
             continue
     try:
@@ -186,6 +197,7 @@ def _get_font(assets_dir: str, size: int):
 
 
 def _shape(text: str) -> str:
+    """تشكيل الحروف العربية (وصل الحروف) + ترتيب الاتجاه RTL للعرض."""
     if _HAS_ARABIC:
         return get_display(arabic_reshaper.reshape(text))
     return text
