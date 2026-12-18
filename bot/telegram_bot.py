@@ -1,10 +1,11 @@
 import logging
 import os
+import re
 import traceback
 
 from telegram import Update
 from telegram.error import BadRequest
-from telegram.ext import Application, CommandHandler, ContextTypes
+from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
 from bot.controls import JobManager, is_admin, register
 from storage.telegram_vault import TelegramVaultManager
@@ -55,12 +56,27 @@ async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     )
 
 
+# رموز اتجاه/مسافات مخفية بتيجي مع النسخ واللصق من نصوص عربي وبتكسر التعرّف على الأمر
+_INVIS = "\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff"
+_VIDEO_RE = re.compile(rf"^[\s{_INVIS}]*/video(?:@\w+)?(?![A-Za-z0-9_])[\s{_INVIS}]*", re.I)
+
+
 async def video_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await _video_flow(update, " ".join(context.args).strip())
+
+
+async def video_text_fallback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """لو تليجرام/المكتبة ما اعتبروش الرسالة أمر (رموز مخفية قبل /video، أو نص عربي لازق فيه)."""
+    text = update.message.text or ""
+    log.info("video fallback matched: %r", text[:80])
+    await _video_flow(update, _VIDEO_RE.sub("", text, count=1).strip())
+
+
+async def _video_flow(update: Update, topic: str) -> None:
     if not is_admin(update):
         await update.message.reply_text("⛔ مش مسموحلك تشغّل إنتاج الفيديو.")
         return
 
-    topic = " ".join(context.args).strip()
     if not topic:
         await update.message.reply_text("اكتب فكرة القصة بعد الأمر، مثال:\n/video شاب فتح طرد بالخطأ وغير حياته")
         return
@@ -117,6 +133,7 @@ def main() -> None:
     app.add_handler(CommandHandler("start", start_cmd))
     app.add_handler(CommandHandler("status", status_cmd))
     app.add_handler(CommandHandler("video", video_cmd))
+    app.add_handler(MessageHandler(filters.TEXT & filters.Regex(_VIDEO_RE), video_text_fallback))
     app.add_error_handler(on_error)
     register(app, jobs)  # /stop + زر الإيقاف + /assets + /delasset + رفع الأصول
 
