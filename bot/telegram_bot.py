@@ -1,12 +1,29 @@
+import logging
 import os
+import traceback
 
 from telegram import Update
+from telegram.error import BadRequest
 from telegram.ext import Application, CommandHandler, ContextTypes
 
 from bot.controls import JobManager, is_admin, register
 from storage.telegram_vault import TelegramVaultManager
 
+logging.basicConfig(
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO
+)
+log = logging.getLogger(__name__)
+
 jobs = JobManager()
+
+
+async def safe_reply(message, text: str, **kwargs):
+    """يبعت الرسالة، ولو التنسيق فشل (Can't parse entities) يعيد الإرسال كنص عادي."""
+    try:
+        return await message.reply_text(text, **kwargs)
+    except BadRequest:
+        kwargs.pop("parse_mode", None)
+        return await message.reply_text(text, **kwargs)
 
 
 def parse_vault_chat_ids() -> list[str]:
@@ -52,17 +69,27 @@ async def video_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     vault_ids = parse_vault_chat_ids()
     vault = TelegramVaultManager(bot_token=bot_token, vault_chat_ids=vault_ids) if (bot_token and vault_ids) else None
 
+    await safe_reply(update.message, "⏳ استلمت الفكرة، بجهّز الإنتاج...")
+
     # الإنتاج بيشتغل كـ background task، فالـ handler بيرجع فوراً وزر/أمر الإيقاف يفضلوا شغالين
-    await jobs.start(
-        update,
-        topic,
-        vault=vault,
-        total_parts=int(os.environ.get("TOTAL_PARTS", "4")),
-        scenes_per_part=int(os.environ.get("SCENES_PER_PART", "22")),
-        work_dir="temp",
-        voice=os.environ.get("TTS_VOICE", "ar-EG-SalmaNeural"),
-        archive_scenes_to_vault=os.environ.get("ARCHIVE_SCENES", "false").lower() == "true",
-    )
+    try:
+        await jobs.start(
+            update,
+            topic,
+            vault=vault,
+            total_parts=int(os.environ.get("TOTAL_PARTS", "4")),
+            scenes_per_part=int(os.environ.get("SCENES_PER_PART", "22")),
+            work_dir="temp",
+            voice=os.environ.get("TTS_VOICE", "ar-EG-SalmaNeural"),
+            archive_scenes_to_vault=os.environ.get("ARCHIVE_SCENES", "false").lower() == "true",
+        )
+    except Exception:
+        log.exception("video job failed to start")
+        await safe_reply(update.message, "❌ فشل بدء الإنتاج:\n" + traceback.format_exc()[-800:])
+
+
+async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    log.error("Unhandled exception", exc_info=context.error)
 
 
 def main() -> None:
@@ -74,6 +101,7 @@ def main() -> None:
     app.add_handler(CommandHandler("start", start_cmd))
     app.add_handler(CommandHandler("status", status_cmd))
     app.add_handler(CommandHandler("video", video_cmd))
+    app.add_error_handler(on_error)
     register(app, jobs)  # /stop + زر الإيقاف + /assets + /delasset + رفع الأصول
 
     print("Bot is running...")
