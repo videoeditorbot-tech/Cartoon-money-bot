@@ -7,6 +7,7 @@ bot/controls.py — زر إيقاف الفيديو + رفع/إدارة الأص�
   ASSETS_DIR=assets
 """
 import asyncio
+import html
 import os
 import tempfile
 import threading
@@ -29,11 +30,11 @@ ADMIN_IDS = {int(x) for x in os.getenv("ADMIN_IDS", "").replace(" ", "").split("
 STOP_KB = InlineKeyboardMarkup([[InlineKeyboardButton("⏹ إيقاف الفيديو", callback_data="stop_job")]])
 
 HELP_ASSETS = (
-    "📁 رفع أصول: ابعت الملف *كـ File/Document* (عشان الشفافية متضيعش) مع كابشن:\n"
-    "`bg forest` ← خلفية\n"
-    "`char hero shock` ← تعبير شخصية (بدون تعبير = neutral)\n"
-    "`sfx boom` ← مؤثر صوتي\n"
-    "أو ابعت ملف ZIP فيه فولدرات backgrounds/ و characters/<اسم>/ و sfx/\n\n"
+    "📁 رفع أصول: ابعت الملف <b>كـ File/Document</b> (عشان الشفافية متضيعش) مع كابشن:\n"
+    "<code>bg forest</code> ← خلفية\n"
+    "<code>char hero shock</code> ← تعبير شخصية (بدون تعبير = neutral)\n"
+    "<code>sfx boom</code> ← مؤثر صوتي\n"
+    "أو ابعت ملف ZIP فيه فولدرات backgrounds/ و characters/&lt;اسم&gt;/ و sfx/\n\n"
     "/assets — عرض الأصول\n"
     "/delasset bg forest | char hero | char hero shock | sfx boom"
 )
@@ -189,12 +190,15 @@ async def cmd_assets(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
         return
     a = scan_assets(ASSETS_DIR)
-    chars = "\n".join(f"  • {n}: {', '.join(e) or '—'}" for n, e in a["characters"].items()) or "  —"
+    e = html.escape
+    chars = "\n".join(
+        f"  • {e(n)}: {e(', '.join(em) or '—')}" for n, em in a["characters"].items()
+    ) or "  —"
     await update.message.reply_text(
-        f"🖼 خلفيات ({len(a['backgrounds'])}): {', '.join(a['backgrounds']) or '—'}\n\n"
+        f"🖼 خلفيات ({len(a['backgrounds'])}): {e(', '.join(a['backgrounds']) or '—')}\n\n"
         f"🧍 شخصيات ({len(a['characters'])}):\n{chars}\n\n"
-        f"🔊 مؤثرات ({len(a['sfx'])}): {', '.join(a['sfx']) or '—'}\n\n" + HELP_ASSETS,
-        parse_mode="Markdown",
+        f"🔊 مؤثرات ({len(a['sfx'])}): {e(', '.join(a['sfx']) or '—')}\n\n" + HELP_ASSETS,
+        parse_mode="HTML",
     )
 
 
