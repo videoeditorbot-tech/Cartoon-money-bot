@@ -66,6 +66,7 @@ async def run_cartoon_episode_pipeline(
     resolution: tuple[int, int] | None = None,
     fps: int | None = None,
     cancel_event: threading.Event | None = None,
+    pause_event: threading.Event | None = None,  # لو اتعمل set الإنتاج يستنى عند أقرب نقطة آمنة
     auto_assets: bool = True,
     resume: bool = False,
 ) -> dict:
@@ -118,6 +119,23 @@ async def run_cartoon_episode_pipeline(
     started = time.monotonic()
     pool = ThreadPoolExecutor(max_workers=workers + tts_concurrency + upload_concurrency + 2)
     loop = asyncio.get_running_loop()
+    pause_event = pause_event or threading.Event()
+
+    async def checkpoint():
+        """نقطة توقف مؤقت آمنة: لو اتطلب إيقاف مؤقت يستنى هنا لحد الاستئناف (والإيقاف النهائي يفضل شغال)."""
+        nonlocal started
+        if cancel_event.is_set():
+            raise asyncio.CancelledError()
+        if not pause_event.is_set():
+            return
+        t0 = time.monotonic()
+        await notify("⏸ الإنتاج متوقف مؤقتاً (المشاهد اللي بتترسم دلوقتي هتخلص الأول). اضغط ▶️ استئناف للمتابعة.")
+        while pause_event.is_set():
+            if cancel_event.is_set():
+                raise asyncio.CancelledError()
+            await asyncio.sleep(1)
+        started += time.monotonic() - t0  # وقت التوقف ما يتحسبش في الوقت المتبقي
+        await notify("▶️ تم الاستئناف، بكمّل الإنتاج...")
 
     async def run_blocking(fn, **kwargs):
         return await loop.run_in_executor(pool, functools.partial(fn, **kwargs))
@@ -150,6 +168,7 @@ async def run_cartoon_episode_pipeline(
     try:
         # ---------- 1. السيناريو (متسلسل لأن كل جزء يعتمد على ملخص اللي قبله) ----------
         for part_num in range(1, total_parts + 1):
+            await checkpoint()
             part_file = episode_dir / f"part_{part_num:02d}.json"
             part_data, last_err = None, None
             if resume and part_file.exists():
@@ -280,8 +299,7 @@ async def run_cartoon_episode_pipeline(
 
             async def process_scene(idx: int, scene: dict) -> tuple[str, str]:
                 nonlocal done, new_done
-                if cancel_event.is_set():
-                    raise asyncio.CancelledError()
+                await checkpoint()
                 audio_file = episode_dir / f"voice_{idx:04d}.mp3"
                 scene_mp4 = episode_dir / f"scene_{idx:04d}.mp4"
                 scene_tmp = episode_dir / f"scene_{idx:04d}.part.mp4"
@@ -306,6 +324,7 @@ async def run_cartoon_episode_pipeline(
                 sfx_file = Path(assets_dir) / "sfx" / f"{sfx_name}.mp3" if sfx_name else None
                 sfx_path_str = str(sfx_file) if (sfx_file and sfx_file.exists()) else None
 
+                await checkpoint()
                 async with render_sem:
                     for render_try in range(3):  # ffmpeg ممكن يتقتل لنقص الرامات: حاول تاني
                         try:
@@ -377,6 +396,7 @@ async def run_cartoon_episode_pipeline(
                 local_clips = [v for _, v in scene_results]
 
             # ---------- 3. الدمج النهائي ----------
+            await checkpoint()
             await notify("🧩 جاري دمج كل المشاهد في الفيديو النهائي...")
             final_video_path = str(episode_dir / "final_episode.mp4")
             await run_blocking(
