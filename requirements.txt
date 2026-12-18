@@ -4,3 +4,4 @@ Pillow>=10.1
 edge-tts
 arabic-reshaper
 python-bidi
+arabic-reshaper
