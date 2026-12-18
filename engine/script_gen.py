@@ -1,442 +1,363 @@
-import asyncio
-import functools
 import json
 import os
-import shutil
-import subprocess
-import time
-from concurrent.futures import ThreadPoolExecutor
-import threading
-from pathlib import Path
-from typing import Callable, Awaitable
+import re
 
-from engine.assets_manager import ensure_scene_assets
-from engine.script_gen import finalize_scenes, generate_story_part, model_chain, classify_gemini_error
-from engine.voice_and_concat import generate_narration, concat_scene_videos, split_for_telegram
-from engine.renderer import render_scene
-from engine.compress import compress_video, LIMIT_MB
-from storage.telegram_vault import TelegramVaultManager
+from google import genai
+from google.genai import types
+
+from engine.assets_manager import safe_name, scan_assets
 
 
-def _parse_res(value: str, default: tuple[int, int]) -> tuple[int, int]:
-    try:
-        w, h = value.lower().split("x")
-        return int(w), int(h)
-    except Exception:  # noqa: BLE001
-        return default
+def _thinking_off(model_name: str) -> dict:
+    """gemini-2.5-flash بيستخدم 'تفكير' بيبطّأ الرد جداً؛ نقفله عشان السيناريو JSON منظّم أصلاً."""
+    if "2.5-flash" in model_name and "lite" not in model_name and hasattr(types, "ThinkingConfig"):
+        return {"thinking_config": types.ThinkingConfig(thinking_budget=0)}
+    return {}
 
 
-def _mem_limit_mb() -> int | None:
-    """حد الرامات للحاوية (cgroup v2 ثم v1) بالميجا، أو None لو مش معروف/غير محدود."""
-    for path in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
-        try:
-            raw = Path(path).read_text().strip()
-            if raw.isdigit() and int(raw) < 1 << 50:
-                return int(raw) // (1024 * 1024)
-        except Exception:  # noqa: BLE001
-            continue
+def _normalize_model(name: str) -> str:
+    """ينضّف اسم الموديل: بيشيل المسافات/الكوتيشن و 'models/' ويحوّل 'Gemini 3.5 Flash-Lite' إلى 'gemini-3.5-flash-lite'."""
+    n = (name or "").strip().strip("\"'`").strip().lower()
+    n = re.sub(r"\s+", "-", n)
+    if n.startswith("models/"):
+        n = n[len("models/"):]
+    return re.sub(r"[^a-z0-9._-]", "", n)
+
+
+DEFAULT_MODEL = "gemini-3.5-flash-lite"
+DEFAULT_FALLBACKS = "gemini-flash-lite-latest,gemini-flash-latest"
+
+
+def model_chain() -> list[str]:
+    """الموديل الأساسي ثم البدائل (لو الأساسي مضغوط). غيّرهم بـ GEMINI_MODEL و GEMINI_FALLBACK_MODELS (مفصولين بفاصلة)."""
+    main = _normalize_model(os.environ.get("GEMINI_MODEL", "")) or DEFAULT_MODEL
+    fb_raw = os.environ.get("GEMINI_FALLBACK_MODELS") or DEFAULT_FALLBACKS
+    out = [main]
+    for m in fb_raw.split(","):
+        m = _normalize_model(m)
+        if m and m not in out:
+            out.append(m)
+    return out
+
+
+def pick_model(attempt: int) -> str:
+    chain = model_chain()
+    return chain[min(attempt // 2, len(chain) - 1)]  # محاولتين على كل موديل
+
+
+def classify_gemini_error(e: Exception) -> tuple[str, str]:
+    """يرجّع (نوع, وصف قصير بالعربي). النوع: fatal (وقّف) | model (بدّل الموديل) | quick (جرّب تاني بسرعة) | backoff (استنى)."""
+    code = getattr(e, "code", None) or getattr(e, "status_code", None)
+    msg = str(e)
+    if code in (401, 403) or "API key" in msg and "invalid" in msg.lower():
+        return "fatal", f"مفتاح GEMINI_API_KEY مش شغال أو مش مسموح ({code})"
+    if code == 404:
+        return "model", "الموديل مش متاح"
+    if code == 400 and ("model" in msg.lower() and ("disallowed" in msg.lower() or "invalid url" in msg.lower())):
+        return "model", "اسم الموديل غير صالح"
+    if code == 400:
+        return "fatal", f"طلب غير صالح (400): {msg[:160]}"
+    if code == 429:
+        return "backoff", "تجاوز حد الاستخدام (429)"
+    if code in (500, 502, 503, 504):
+        return "backoff", f"الخدمة مضغوطة ({code})"
+    if isinstance(e, (ValueError, json.JSONDecodeError)):
+        return "quick", f"رد غير صالح: {msg[:80]}"
+    return "backoff", f"{type(e).__name__}: {msg[:100]}"
+
+ALLOWED_EMOTIONS = ["neutral", "talk", "happy", "sad", "shock", "angry", "thinking"]
+ALLOWED_ACTIONS = ["idle", "walk", "idle_shake", "pop_in"]
+ALLOWED_CAMERAS = ["static", "zoom_in_slow", "snap_zoom_face", "pan_right", "pan_left"]
+ALLOWED_POSITIONS = ["left", "center", "right", "left_to_center"]
+
+
+def get_response_schema() -> dict:
+    """Schema كـ dict عادي (أضمن من بناء types.Schema يدوياً) مع enum لتقييد القيم."""
+    character = {
+        "type": "OBJECT",
+        "properties": {
+            "name": {"type": "STRING"},
+            "position": {"type": "STRING", "enum": ALLOWED_POSITIONS},
+            "action": {"type": "STRING", "enum": ALLOWED_ACTIONS},
+            "emotion": {"type": "STRING", "enum": ALLOWED_EMOTIONS},
+            "talking": {"type": "BOOLEAN"},
+        },
+        "required": ["name", "position", "action", "emotion", "talking"],
+    }
+    scene = {
+        "type": "OBJECT",
+        "properties": {
+            "id": {"type": "INTEGER"},
+            "background": {"type": "STRING"},
+            "camera": {"type": "STRING", "enum": ALLOWED_CAMERAS},
+            "duration_hint": {"type": "INTEGER"},
+            "sfx": {"type": "STRING"},
+            "narration": {"type": "STRING"},
+            "characters": {"type": "ARRAY", "items": character},
+            "on_screen_text": {"type": "STRING"},
+        },
+        "required": ["id", "background", "camera", "duration_hint", "sfx",
+                     "narration", "characters", "on_screen_text"],
+    }
+    return {
+        "type": "OBJECT",
+        "properties": {"title": {"type": "STRING"}, "scenes": {"type": "ARRAY", "items": scene}},
+        "required": ["title", "scenes"],
+    }
+
+
+# ----------------------------------------------------------------- post-processing
+_CONTINUED_RE = re.compile(r"يتبع|نهاية\s+الجزء|الجزء\s+(?:التالي|القادم)|to be continued", re.IGNORECASE)
+
+# كلمات في الكابشن بتدّعي شيء مش ممكن نعرضه بالأصول الحالية → نشيل الكابشن بدل ما يكذّب الصورة
+_UNSUPPORTED_VISUALS_RE = re.compile(r"قناع|أقنعة|اقنعة|وحش|شبح|الجميع|الناس|حشد")
+
+_TIME_RE = re.compile(r"عد[ّ]?اد|العد\s+التنازلي|مؤقت|الوقت\s+ينفد|الوقت\s+بينفد")
+_BOX_RE = re.compile(r"صندوق")
+
+# كابشن بيذكر صوت → مؤثر صوتي مناسب لو sfx فاضي (بشرط وجوده في الأصول)
+_SFX_KEYWORDS = [
+    (re.compile(r"خطوات"), ["footsteps", "creak"]),
+    (re.compile(r"ضحك"), ["suspense", "reveal_sting"]),
+    (re.compile(r"أصوات|صوت|همس"), ["creak", "suspense"]),
+    (re.compile(r"نبض"), ["heartbeat"]),
+    (re.compile(r"الوقت\s+ينفد|الوقت\s+بينفد|عد[ّ]?اد|مؤقت"), ["tick_tock", "beep"]),
+]
+
+_AR_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")
+_WORD_NUMS = {"واحدة": 1, "واحد": 1, "اثنتين": 2, "ثلاث": 3, "ثلاثة": 3, "أربع": 4, "اربع": 4,
+              "أربعة": 4, "خمس": 5, "خمسة": 5, "عشر": 10, "عشرة": 10}
+
+
+def _clean_caption(text: str) -> str:
+    """يشيل أي علامة استكمال (يتبع...) ويقصّ الكابشن لـ 6 كلمات."""
+    text = (text or "").strip()
+    if _CONTINUED_RE.search(text):
+        return ""
+    return " ".join(text.split()[:6])
+
+
+def parse_time_phrase(text: str) -> int | None:
+    """'دقيقة واحدة' → 60 ، 'دقيقتان' → 120 ، '30 ثانية' → 30 ، '03:15' → 195. None لو مفيش وقت صريح."""
+    t = (text or "").translate(_AR_DIGITS)
+    m = re.search(r"(\d{1,2})\s*:\s*(\d{2})", t)
+    if m:
+        return int(m.group(1)) * 60 + int(m.group(2))
+    if re.search(r"دقيقتين|دقيقتان", t):
+        return 120
+    m = re.search(r"(\d+)\s*(دقيقة|دقائق|دقايق)", t)
+    if m:
+        return int(m.group(1)) * 60
+    m = re.search(r"(\d+)\s*(ثانية|ثواني|ثوان)", t)
+    if m:
+        return int(m.group(1))
+    m = re.search(r"(واحدة|واحد|ثلاث|ثلاثة|أربع|اربع|أربعة|خمس|خمسة|عشر|عشرة)\s*(دقيقة|دقائق|دقايق)", t)
+    if m:
+        return _WORD_NUMS[m.group(1)] * 60
+    if re.search(r"دقيقة\s+واحدة", t):
+        return 60
     return None
 
 
-def _make_silence(path: str, seconds: float) -> None:
-    """صوت صامت للمشاهد اللي ملهاش تعليق (بدل ما التوليد يفشل)."""
-    subprocess.run(
-        ["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono",
-         "-t", str(max(1.0, seconds)), "-c:a", "libmp3lame", "-q:a", "9", path],
-        check=True,
-    )
+def _estimate_seconds(scene: dict) -> float:
+    words = len((scene.get("narration") or "").split())
+    est = words / 2.6 if words else float(scene.get("duration_hint", 4))
+    return min(max(est, 3.0), 14.0)
 
 
-def _fmt_eta(seconds: float) -> str:
-    m, s = divmod(int(seconds), 60)
-    return f"{m}د {s:02d}ث" if m else f"{s}ث"
-
-
-async def run_cartoon_episode_pipeline(
-    topic: str,
-    total_parts: int = 4,
-    scenes_per_part: int = 22,
-    assets_dir: str = "assets",
-    work_dir: str = "temp",
-    voice: str = "ar-EG-ShakirNeural",
-    vault: TelegramVaultManager | None = None,
-    archive_scenes_to_vault: bool = False,
-    on_progress: Callable[[str], Awaitable[None]] | None = None,
-    render_workers: int | None = None,
-    resolution: tuple[int, int] | None = None,
-    fps: int | None = None,
-    cancel_event: threading.Event | None = None,
-    auto_assets: bool = True,
-    resume: bool = False,
-) -> dict:
+def normalize_countdowns(scenes: list[dict], start_seconds: int | None = None) -> None:
     """
-    ينتج حلقة كرتون طويلة. التحسينات:
-    - كل الدوال الثقيلة بتشتغل في threads فلا تحجب event loop الخاص بالبوت.
-    - التعليق الصوتي (شبكة) والرسم (CPU) والرفع (شبكة) بيتداخلوا بدل ما يتنفذوا ورا بعض.
-    - ضبط السرعة من env: RENDER_WORKERS (افتراضي 2)، RENDER_RES (مثلاً 854x480)، RENDER_FPS.
+    كل مشهد خلفيته bg_countdown بياخد scene["countdown"] = {"from": s, "to": s}.
+    العدّاد بينزل باستمرار عبر الحلقة كلها (مش ثابت 05:00)، وبيحترم أي وقت صريح مذكور في الكابشن.
     """
-    # الافتراضي بيتظبط على رامات السيرفر: ≤ 512MB → عامل واحد و 854x480 (أمان من قتل ffmpeg)
-    mem = _mem_limit_mb()
-    low_mem = mem is not None and mem <= 512
-    workers = render_workers or int(os.getenv("RENDER_WORKERS", "1" if low_mem else "2"))
-    resolution = resolution or _parse_res(
-        os.getenv("RENDER_RES", "854x480" if low_mem else "1280x720"), (854, 480) if low_mem else (1280, 720)
-    )
-    fps = fps or int(os.getenv("RENDER_FPS", "12"))
-    tts_concurrency = int(os.getenv("TTS_CONCURRENCY", "4"))
-    upload_concurrency = int(os.getenv("UPLOAD_CONCURRENCY", "2"))
+    cur = int(start_seconds if start_seconds is not None else os.environ.get("COUNTDOWN_START", "300"))
+    for sc in scenes:
+        if sc.get("background") != "bg_countdown":
+            sc.pop("countdown", None)
+            continue
+        said = parse_time_phrase(sc.get("on_screen_text", ""))
+        if said is not None:
+            cur = said
+        nxt = max(0, int(round(cur - _estimate_seconds(sc))))
+        sc["countdown"] = {"from": cur, "to": nxt}
+        cur = nxt
+        # الشخصية بتتحط على اليمين عشان ما تغطيش أرقام العدّاد اللي في نص الشاشة
+        chars = sc.get("characters") or []
+        if len(chars) == 1 and chars[0].get("position") == "center" and chars[0].get("action") != "walk":
+            chars[0]["position"] = "right"
 
-    work_p = Path(work_dir)
-    episode_dir = work_p / "current_episode"
-    if episode_dir.exists() and not resume:
-        shutil.rmtree(episode_dir, ignore_errors=True)
-    episode_dir.mkdir(parents=True, exist_ok=True)
 
-    # ---- نقاط الحفظ: بتخلّي الحلقة تكمّل بعد أي إيقاف/restart من آخر حاجة خلصت ----
-    progress_path = episode_dir / "progress.json"
-    progress: dict = {"scenes": {}, "final": None}
-    if resume and progress_path.exists():
-        try:
-            progress = json.loads(progress_path.read_text(encoding="utf-8"))
-        except Exception:  # noqa: BLE001
-            progress = {"scenes": {}, "final": None}
-    if resume:  # امسح أي ملفات نص-مكتملة من التشغيل اللي اتقطع
-        for sub in ["frames_tmp", "concat_tmp"]:
-            shutil.rmtree(episode_dir / sub, ignore_errors=True)
-        for leftover in list(episode_dir.glob("voice_*.mp3")) + list(episode_dir.glob("*.part.mp4")):
-            leftover.unlink(missing_ok=True)
-
-    def _atomic_write(path: Path, text: str) -> None:
-        tmp = path.with_suffix(path.suffix + ".tmp")
-        tmp.write_text(text, encoding="utf-8")
-        os.replace(tmp, path)
-
-    def save_progress() -> None:
-        _atomic_write(progress_path, json.dumps(progress, ensure_ascii=False))
-
-    cancel_event = cancel_event or threading.Event()
-    started = time.monotonic()
-    pool = ThreadPoolExecutor(max_workers=workers + tts_concurrency + upload_concurrency + 2)
-    loop = asyncio.get_running_loop()
-
-    async def run_blocking(fn, **kwargs):
-        return await loop.run_in_executor(pool, functools.partial(fn, **kwargs))
-
-    async def notify(msg: str):
-        if on_progress:
-            try:
-                await on_progress(msg)
-            except Exception:  # noqa: BLE001  فشل إشعار لا يجب أن يوقف الإنتاج
-                pass
-
-    async def compress_if_big(path: str) -> None:
-        """لو الفيديو أكبر من حد التحميل (20MB) يتضغط في مكانه."""
-        try:
-            size = Path(path).stat().st_size
-            if size > LIMIT_MB * 1024 * 1024:
-                await notify(f"🗜️ الفيديو {size / 1048576:.0f}MB — جاري ضغطه لأقل من {LIMIT_MB:.0f}MB...")
-                await run_blocking(compress_video, src=path)
-                await notify(f"✅ بعد الضغط: {Path(path).stat().st_size / 1048576:.1f}MB")
-        except Exception as e:  # noqa: BLE001  فشل الضغط ما يوقفش الإنتاج (التقسيم هيشتغل بعده)
-            await notify(f"⚠️ تعذّر ضغط الفيديو: {str(e)[:120]}")
-
-    all_scenes: list[dict] = []
-    story_title = f"قصة: {topic[:50]}"
-    previous_summary = ""
-    part_summaries: list[str] = []
-    global_scene_counter = 0
-    tasks: list[asyncio.Task] = []
-
-    try:
-        # ---------- 1. السيناريو (متسلسل لأن كل جزء يعتمد على ملخص اللي قبله) ----------
-        for part_num in range(1, total_parts + 1):
-            part_file = episode_dir / f"part_{part_num:02d}.json"
-            part_data, last_err = None, None
-            if resume and part_file.exists():
-                try:
-                    part_data = json.loads(part_file.read_text(encoding="utf-8"))
-                    await notify(f"♻️ استرجاع سيناريو الجزء {part_num} من {total_parts} (كان متولّد قبل التوقف)")
-                except Exception:  # noqa: BLE001
-                    part_data = None
-            if part_data is None:
-                await notify(f"✍️ جاري توليد سيناريو الجزء {part_num} من {total_parts}...")
-            chain, midx, fails, cycles = model_chain(), 0, 0, 0
-            for attempt in range(9 if part_data is None else 0):  # إعادة محاولة لأخطاء Gemini المؤقتة (503/429)
-                try:
-                    part_data = await run_blocking(
-                        generate_story_part,
-                        topic=topic,
-                        part_number=part_num,
-                        total_parts=total_parts,
-                        scenes_per_part=scenes_per_part,
-                        previous_summary=previous_summary,
-                        known_characters=sorted({c.get("name") for s in all_scenes for c in s.get("characters", []) if c.get("name")}),
-                        known_backgrounds=sorted({s.get("background") for s in all_scenes if s.get("background")}),
-                        assets_dir=assets_dir,
-                        model_name=chain[midx],
-                    )
-                    break
-                except Exception as e:  # noqa: BLE001
-                    last_err = e
-                    kind, why = classify_gemini_error(e)
-                    if kind == "fatal" or attempt == 8:
+def fix_scene_consistency(scenes: list[dict], available_bgs: set[str], available_sfx: set[str],
+                          n_characters: int = 1) -> None:
+    """يخلّي الكابشن/الخلفية/المؤثر متسقين مع بعض (بدون استدعاء Gemini تاني)."""
+    for sc in scenes:
+        cap = sc.get("on_screen_text", "") or ""
+        # 1) كابشن بيدّعي حاجة مش ممكن نعرضها
+        if cap and n_characters <= 1 and _UNSUPPORTED_VISUALS_RE.search(cap):
+            sc["on_screen_text"] = cap = ""
+        # 2) الخلفية لازم تطابق الكابشن
+        if _BOX_RE.search(cap) and sc.get("background") not in {"bg_box_closeup", "bg_attic"} \
+                and "bg_box_closeup" in available_bgs:
+            sc["background"] = "bg_box_closeup"
+        elif (_TIME_RE.search(cap) or parse_time_phrase(cap) is not None) and "bg_countdown" in available_bgs and sc.get("background") != "bg_countdown":
+            sc["background"] = "bg_countdown"
+        # 3) صوت مذكور في الكابشن ومفيش مؤثر → حط مؤثر مناسب
+        if cap and not sc.get("sfx"):
+            for rx, names in _SFX_KEYWORDS:
+                if rx.search(cap):
+                    pick = next((n for n in names if n in available_sfx), "")
+                    if pick:
+                        sc["sfx"] = pick
                         break
-                    fails += 1
-                    if kind in ("model", "backoff") or fails >= 2:  # بدّل فوراً للموديل اللي بعده (وبيلف على القائمة)
-                        midx = (midx + 1) % len(chain)
-                        fails = 0
-                    nxt = chain[midx]
-                    if kind == "model":
-                        wait = 1
-                    elif kind == "quick":
-                        wait = 3
-                    elif midx != 0:
-                        wait = 3  # لسه فيه موديل مجرّبناهوش في اللفة دي
-                    else:
-                        wait = min(10 * 2 ** cycles, 60)  # خلصت لفة كاملة: استنى 10، 20، 40، 60...
-                        cycles += 1
-                    await notify(
-                        f"⏳ تعذّر توليد الجزء {part_num}: {why}\n"
-                        f"إعادة المحاولة بعد {wait}ث ({attempt + 2}/9) — الموديل: {nxt}"
-                    )
-                    await asyncio.sleep(wait)
-            if part_data is None:
-                raise RuntimeError(f"فشل توليد الجزء {part_num}: {last_err}")
-            if not part_file.exists():
-                _atomic_write(part_file, json.dumps(part_data, ensure_ascii=False))
 
-            if part_num == 1 and part_data.get("title"):
-                story_title = part_data["title"]
 
-            part_scenes = part_data.get("scenes", [])
-            for sc in part_scenes:
-                global_scene_counter += 1
-                sc["id"] = global_scene_counter
-                all_scenes.append(sc)
+def diversify_scenes(scenes: list[dict]) -> None:
+    """يكسر التكرار: نفس الخلفية+الكاميرا+التعبير 3 مرات ورا بعض → غيّر الكاميرا/المكان."""
+    cams = ["zoom_in_slow", "pan_right", "snap_zoom_face", "pan_left", "static"]
+    spots = ["center", "left", "right"]
 
-            narr = [s.get("narration", "") for s in part_scenes if s.get("narration")]
-            if narr:
-                picks = narr[:2] + (narr[len(narr) // 2: len(narr) // 2 + 1]) + narr[-3:]
-                part_summaries.append(f"[ج{part_num}] " + " | ".join(dict.fromkeys(picks)))
-            previous_summary = " ".join(part_summaries)[-1200:]  # آخر ~1200 حرف: كل الأجزاء مش آخر جزء بس
+    def sig(sc):
+        ch = sc.get("characters") or [{}]
+        return (sc.get("background"), sc.get("camera"), ch[0].get("emotion"))
 
-        # تنضيف نهائي: شيل "يتبع"، طابق الخلفية/المؤثر مع الكابشن، كسّر التكرار، وظبّط العدّاد التنازلي
-        finalize_scenes(all_scenes, assets_dir)
+    for i in range(2, len(scenes)):
+        if sig(scenes[i]) == sig(scenes[i - 1]) == sig(scenes[i - 2]):
+            sc = scenes[i]
+            cur = sc.get("camera")
+            sc["camera"] = next(c for c in cams if c != cur and c != scenes[i - 1].get("camera"))
+            chars = sc.get("characters") or []
+            if len(chars) == 1 and chars[0].get("action") in (None, "idle"):
+                prev_pos = (scenes[i - 1].get("characters") or [{}])[0].get("position")
+                chars[0]["position"] = next(p for p in spots if p != prev_pos)
 
-        script_json_path = episode_dir / "script.json"
-        script_json_path.write_text(
-            json.dumps({"title": story_title, "scenes": all_scenes}, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
 
-        if vault:
-            try:
-                await vault.upload_file(
-                    key_name=f"script_{story_title[:25]}",
-                    file_path=str(script_json_path),
-                    caption=f"📜 سيناريو: {story_title}",
-                    delete_local_after=False,
-                )
-            except Exception:  # noqa: BLE001  فشل أرشفة السيناريو لا يوقف الإنتاج
-                pass
+def finalize_scenes(scenes: list[dict], assets_dir: str | None = None) -> list[dict]:
+    """نقطة دخول واحدة: تنضيف نهائي لكل مشاهد الحلقة (آمن لو اتنادى أكتر من مرة)."""
+    assets_dir = assets_dir or os.environ.get("ASSETS_DIR", "assets")
+    avail = scan_assets(assets_dir)
+    for sc in scenes:
+        sc["on_screen_text"] = _clean_caption(sc.get("on_screen_text", ""))
+    fix_scene_consistency(scenes, set(avail["backgrounds"]), set(avail["sfx"]), len(avail["characters"]))
+    diversify_scenes(scenes)
+    normalize_countdowns(scenes)
+    return scenes
 
-        # ---------- 1.5 توليد أي أصول ناقصة (خلفيات/شخصيات) تلقائياً ----------
-        if auto_assets:
-            generated = await run_blocking(ensure_scene_assets, scenes=all_scenes, assets_dir=assets_dir)
-            if generated:
-                await notify(f"🎨 تم توليد {len(generated)} أصل ناقص تلقائياً (استبدلها بصورك متى شئت)")
 
-        final_info = progress.get("final") if resume else None
-        total_scenes = len(all_scenes)
-        if final_info and final_info.get("parts") and all(Path(x).exists() for x in final_info["parts"]):
-            await notify("♻️ الفيديو النهائي كان جاهز قبل التوقف، بكمّل من مرحلة الإرسال.")
-            final_video_path = final_info["path"]
-            final_parts = list(final_info["parts"])
-            # فيديو اتعمل قبل كده وكبير؟ اضغطه وأعد التقسيم لو لسه محتاج
-            if Path(final_video_path).exists() and Path(final_video_path).stat().st_size > LIMIT_MB * 1024 * 1024:
-                await compress_if_big(final_video_path)
-                for old_part in final_parts:
-                    if old_part != final_video_path:
-                        Path(old_part).unlink(missing_ok=True)
-                final_parts = await run_blocking(split_for_telegram, video_path=final_video_path)
-                progress["final"] = {"path": final_video_path, "parts": list(final_parts)}
-                save_progress()
-        else:
-            # ---------- 2. المشاهد: صوت ∥ رسم ∥ رفع بشكل متداخل ----------
-            total_scenes = len(all_scenes)
-            tts_sem = asyncio.Semaphore(tts_concurrency)
-            render_sem = asyncio.Semaphore(workers)
-            upload_sem = asyncio.Semaphore(upload_concurrency)
-            done = 0
-            new_done = 0
-            archive = bool(vault and archive_scenes_to_vault)
+def generate_story_part(
+    topic: str,
+    part_number: int = 1,
+    total_parts: int = 1,
+    scenes_per_part: int = 25,
+    previous_summary: str = "",
+    model_name: str | None = None,
+    known_characters: list[str] | None = None,
+    known_backgrounds: list[str] | None = None,
+    assets_dir: str | None = None,
+    attempt: int = 0,
+) -> dict:
+    api_key = os.environ.get("GEMINI_API_KEY")
+    if not api_key:
+        raise ValueError("GEMINI_API_KEY غير مضبوط في متغيرات البيئة.")
+    model_name = model_name or pick_model(attempt)
+    assets_dir = assets_dir or os.environ.get("ASSETS_DIR", "assets")
 
-            resumed_n = sum(1 for v in progress["scenes"].values() if v) if resume else 0
-            if resumed_n:
-                await notify(f"♻️ استكمال: {resumed_n} مشهد جاهز من قبل، باقي {total_scenes - resumed_n}")
-            await notify(
-                f"🎬 بدء تنفيذ {total_scenes} مشهد ({resolution[0]}x{resolution[1]} @ {fps}fps، {workers} عمّال)..."
-            )
+    client = genai.Client(api_key=api_key)
 
-            async def process_scene(idx: int, scene: dict) -> tuple[str, str]:
-                nonlocal done, new_done
-                if cancel_event.is_set():
-                    raise asyncio.CancelledError()
-                audio_file = episode_dir / f"voice_{idx:04d}.mp3"
-                scene_mp4 = episode_dir / f"scene_{idx:04d}.mp4"
-                scene_tmp = episode_dir / f"scene_{idx:04d}.part.mp4"
+    # الأصول المتاحة + اللي اتستخدم في الأجزاء السابقة (عشان الأسماء تفضل ثابتة)
+    avail = scan_assets(assets_dir)
+    chars = sorted(set(known_characters or []) | set(avail["characters"]))
+    bgs = sorted(set(known_backgrounds or []) | set(avail["backgrounds"]))
+    sfx_available = avail["sfx"]
 
-                # مشهد اتعمل قبل التوقف؟ استخدمه وما تعيدش رسمه
-                prev = progress["scenes"].get(str(idx)) if resume else None
-                if prev:
-                    kind_p, val_p = prev
-                    if kind_p == "vault" or (Path(val_p).exists() and Path(val_p).stat().st_size > 0):
-                        done += 1
-                        return (kind_p, val_p)
+    dialect_rule = (
+        "اللهجة: الـ narration والـ on_screen_text بنفس اللهجة بالظبط، عامية مصرية بسيطة (بدون خلط مع فصحى ثقيلة)."
+        if os.environ.get("STORY_DIALECT", "egyptian").lower() != "msa"
+        else "اللهجة: الـ narration والـ on_screen_text بنفس المستوى، فصحى مبسطة (بدون كلمات عامية)."
+    )
 
-                text = (scene.get("narration") or "").strip()
-                async with tts_sem:
-                    if text:
-                        await run_blocking(generate_narration, text=text, output_mp3=str(audio_file), voice=voice)
-                    else:
-                        await run_blocking(_make_silence, path=str(audio_file),
-                                           seconds=float(scene.get("duration_hint", 4)))
+    system_instruction = f"""
+أنت كاتب سيناريو لفيديوهات كرتون طويلة على يوتيوب بأسلوب القصص الحياتية والمفارقات والمفاجآت (Storytime & Twists).
+مهمتك إخراج سيناريو مقسّم لمشاهد قصيرة (كل مشهد تقريباً 5 إلى 10 ثواني من الكلام، أي 12 إلى 28 كلمة).
 
-                sfx_name = scene.get("sfx")
-                sfx_file = Path(assets_dir) / "sfx" / f"{sfx_name}.mp3" if sfx_name else None
-                sfx_path_str = str(sfx_file) if (sfx_file and sfx_file.exists()) else None
+قواعد إلزامية:
+1. استخدم فقط هذه القيم في الحقول:
+   - emotion: {ALLOWED_EMOTIONS}
+   - action: {ALLOWED_ACTIONS}
+   - camera: {ALLOWED_CAMERAS}
+   - position: {ALLOWED_POSITIONS}
+2. في الجزء الأول (part_number == 1): ابدأ بهوك قوي جداً ومثير للفضول في أول مشهدين بدون مقدمات مملة.
+3. اجعل ردود الفعل (`emotion` و `camera`) متغيرة ومتناسقة مع أحداث القصة وتصاعد التوتر والمفاجآت لتجنب الملل.
+4. `on_screen_text` يجب أن يكون نصاً قصيراً جداً (من كلمتين إلى 6 كلمات) أو فارغاً `""` إذا لم يكن هناك داعٍ.
+5. اللغة: عربية طبيعية جذابة مناسبة للتعليق الصوتي (حقل narration فقط). باقي الحقول بالإنجليزية.
+6. أسماء الشخصيات (`name`): إنجليزية snake_case بحروف صغيرة (مثل hero, mother, boss)، ثابتة طوال القصة، من 1 إلى 3 شخصيات في المشهد.
+7. أسماء الخلفيات (`background`): إنجليزية snake_case تبدأ بـ bg_ (مثل bg_room, bg_street_night). أعد استخدام نفس الخلفيات بين المشاهد ولا تتجاوز 8 خلفيات مختلفة في القصة كلها.
+8. `sfx`: اختر فقط من قائمة المؤثرات المتاحة، أو اتركه فارغاً "" إن لم يناسب أي منها.
+9. `duration_hint` بالثواني (من 4 إلى 10).
+10. ممنوع كتابة كلمة "يتبع" أو "نهاية الجزء" أو أي علامة استكمال في أي حقل. الفيديو النهائي قطعة واحدة متصلة.
+11. `on_screen_text` لازم يوصف شيئاً يظهر فعلاً على الشاشة بالأصول المتاحة فقط (الشخصيات والخلفيات المذكورة في الطلب).
+    لا تذكر أقنعة أو أشخاصاً أو وحوشاً أو أشياء ما عندنا لها أصل بصري. لو الحدث صوت (خطوات، ضحكة) اختر `sfx` مناسب له.
+12. الخلفية لازم تطابق نص الشاشة: الصندوق ← bg_box_closeup أو bg_attic، والعد التنازلي/الوقت ← bg_countdown (لو متاحة).
+    لا تكتب وقتاً محدداً في `on_screen_text` إلا في مشهد عدّاد، والأوقات لازم تنزل بالترتيب (5 دقائق ثم أقل).
+13. {dialect_rule}
+14. نوّع بين المشاهد: غيّر الخلفية كل 3 مشاهد على الأكثر، ولا تكرر نفس الجملة أو نفس رد الفعل أكتر من مشهدين ورا بعض،
+    وبدّل `camera` و`position` و`emotion` مع تصاعد الأحداث.
+"""
 
-                async with render_sem:
-                    for render_try in range(3):  # ffmpeg ممكن يتقتل لنقص الرامات: حاول تاني
-                        try:
-                            await run_blocking(
-                                render_scene,
-                                scene=scene,
-                                audio_path=str(audio_file),
-                                output_mp4=str(scene_tmp),
-                                assets_dir=assets_dir,
-                                work_dir=str(episode_dir / "frames_tmp"),
-                                resolution=resolution,
-                                fps=fps,
-                                sfx_path=sfx_path_str,
-                                should_stop=cancel_event.is_set,
-                            )
-                            break
-                        except RuntimeError:
-                            if render_try == 2 or cancel_event.is_set():
-                                raise
-                            scene_tmp.unlink(missing_ok=True)
-                            await asyncio.sleep(3)
-                audio_file.unlink(missing_ok=True)
-                os.replace(scene_tmp, scene_mp4)  # المشهد ما يتعتبرش جاهز إلا بعد اكتماله
+    prompt = f"""
+الموضوع الأساسي: {topic}
+الجزء الحالي: {part_number} من {total_parts}
+عدد المشاهد المطلوبة في هذا الجزء: تقريباً {scenes_per_part} مشهد.
+ملخص ما سبق: {previous_summary if previous_summary else "بداية القصة."}
 
-                result = ("local", str(scene_mp4))
-                if archive:
-                    async with upload_sem:
-                        try:
-                            rec = await vault.upload_file(
-                                key_name=f"ep_scene_{idx:04d}",
-                                file_path=str(scene_mp4),
-                                caption=f"🎞️ {story_title} - مشهد {idx}",
-                                delete_local_after=True,
-                            )
-                            result = ("vault", rec["key"])
-                        except Exception:  # noqa: BLE001  لو الرفع فشل يفضل المشهد محلياً
-                            pass
+الشخصيات المستخدمة/المتاحة (استخدم نفس الأسماء): {', '.join(chars) or 'لا يوجد بعد — اختر أنت'}
+الخلفيات المستخدمة/المتاحة (أعد استخدامها): {', '.join(bgs) or 'لا يوجد بعد — اختر أنت'}
+المؤثرات الصوتية المتاحة: {', '.join(sfx_available) or 'لا يوجد (اترك sfx فارغاً)'}
+{"هذا هو الجزء الأخير: اختم القصة بنهاية مرضية أو مفاجأة قوية (بدون كلمة يتبع)." if part_number == total_parts else "لا تنهِ القصة؛ اترك الأحداث مفتوحة للجزء التالي لكن بدون كتابة كلمة يتبع في أي مشهد، وأكمل الحدث بشكل طبيعي."}
+"""
 
-                done += 1
-                new_done += 1
-                progress["scenes"][str(idx)] = [result[0], result[1]]
-                save_progress()
-                if done == 1 or done % 10 == 0 or done == total_scenes:
-                    elapsed = time.monotonic() - started
-                    eta = (elapsed / max(new_done, 1)) * (total_scenes - done)
-                    await notify(f"🎬 اكتمل {done}/{total_scenes} مشهد — المتبقي تقريباً {_fmt_eta(eta)}")
-                return result
+    response = client.models.generate_content(
+        model=model_name,
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            system_instruction=system_instruction,
+            response_mime_type="application/json",
+            response_schema=get_response_schema(),
+            temperature=0.8,
+            **_thinking_off(model_name),
+        ),
+    )
+    if not response.text:
+        raise ValueError("Gemini رجّع رد فاضي (غالباً فلتر أمان أو ضغط على الـ API).")
 
-            tasks = [asyncio.create_task(process_scene(i, sc)) for i, sc in enumerate(all_scenes, start=1)]
-            scene_results: list[tuple[str, str]] = list(await asyncio.gather(*tasks))  # يحافظ على ترتيب المشاهد
+    data = json.loads(response.text)
+    scenes = data.get("scenes") or []
+    if not scenes:
+        raise ValueError("Gemini لم يُرجع أي مشاهد.")
 
-            # ---------- استرجاع المشاهد المؤرشفة (بالتوازي) ----------
-            if any(kind == "vault" for kind, _ in scene_results):
-                await notify("📥 جاري استرجاع المشاهد من مخزن تليجرام للدمج النهائي...")
-                dl_sem = asyncio.Semaphore(3)
+    # تنظيف وتأمين القيم لتفادي أي قيمة خارجة عن القاموس
+    sfx_set = set(sfx_available)
+    for idx, sc in enumerate(scenes, start=1):
+        sc["id"] = idx
+        sc["background"] = safe_name(sc.get("background") or "") or "bg_room"
+        if sc.get("camera") not in ALLOWED_CAMERAS:
+            sc["camera"] = "static"
+        try:
+            dur = int(sc.get("duration_hint") or 5)
+        except (TypeError, ValueError):
+            dur = 5
+        sc["duration_hint"] = min(max(dur, 3), 12)
+        sc["sfx"] = sc.get("sfx") if sc.get("sfx") in sfx_set else ""
+        sc["narration"] = (sc.get("narration") or "").strip()
+        sc["on_screen_text"] = _clean_caption(sc.get("on_screen_text") or "")
+        sc["characters"] = (sc.get("characters") or [])[:3]
+        for ch in sc["characters"]:
+            if ch.get("emotion") not in ALLOWED_EMOTIONS:
+                ch["emotion"] = "neutral"
+            if ch.get("action") not in ALLOWED_ACTIONS:
+                ch["action"] = "idle"
+            if ch.get("position") not in ALLOWED_POSITIONS:
+                ch["position"] = "center"
+            ch["name"] = safe_name(ch.get("name") or "") or "hero"
+            ch["talking"] = bool(ch.get("talking"))
 
-                async def restore(i: int, kind: str, val: str) -> str:
-                    if kind == "local":
-                        return val
-                    dest = episode_dir / f"restored_{i:04d}.mp4"
-                    async with dl_sem:
-                        await vault.download_file(val, str(dest))
-                    return str(dest)
-
-                local_clips = list(await asyncio.gather(
-                    *[restore(i, k, v) for i, (k, v) in enumerate(scene_results, start=1)]
-                ))
-            else:
-                local_clips = [v for _, v in scene_results]
-
-            # ---------- 3. الدمج النهائي ----------
-            await notify("🧩 جاري دمج كل المشاهد في الفيديو النهائي...")
-            final_video_path = str(episode_dir / "final_episode.mp4")
-            await run_blocking(
-                concat_scene_videos,
-                scene_mp4_list=local_clips,
-                output_final_mp4=final_video_path,
-                work_dir=str(episode_dir / "concat_tmp"),
-                cleanup_scenes=True,
-            )
-
-            await compress_if_big(final_video_path)
-            # تليجرام (للبوتات) بيسمح بـ 50MB بس: لو الفيديو أكبر بيتقسّم لأجزاء متتابعة
-            final_parts: list[str] = await run_blocking(split_for_telegram, video_path=final_video_path)
-            if len(final_parts) > 1:
-                await notify(f"✂️ الفيديو أكبر من حد تليجرام، اتقسّم لـ {len(final_parts)} أجزاء.")
-            progress["final"] = {"path": final_video_path, "parts": list(final_parts)}
-            save_progress()
-
-        vault_records: list[dict] = []
-        if vault:
-            await notify("☁️ جاري رفع الفيديو النهائي إلى مخزن تليجرام...")
-            for n, part in enumerate(final_parts, start=1):
-                suffix = f"_part{n:02d}" if len(final_parts) > 1 else ""
-                try:
-                    vault_records.append(await vault.upload_file(
-                        key_name=f"final_{story_title[:30]}{suffix}",
-                        file_path=part,
-                        caption=f"🎬 {story_title}{f' (جزء {n}/{len(final_parts)})' if suffix else ''}\nعدد المشاهد: {total_scenes}",
-                        delete_local_after=False,
-                    ))
-                except Exception as e:  # noqa: BLE001
-                    await notify(f"⚠️ تعذّر رفع الجزء {n} للمخزن: {str(e)[:120]}")
-
-        return {
-            "title": story_title,
-            "total_scenes": total_scenes,
-            "final_video_path": final_video_path,
-            "final_parts": final_parts,
-            "vault_record": vault_records[0] if vault_records else None,
-            "vault_records": vault_records,
-            "elapsed_sec": int(time.monotonic() - started),
-        }
-
-    except asyncio.CancelledError:
-        cancel_event.set()  # يوقف الـ threads اللي بترسم دلوقتي
-        raise
-
-    finally:
-        # لو حصل خطأ: أوقف باقي المهام المعلّقة بدل ما تكمل في الخلفية
-        cancel_event.set()
-        for t in tasks:
-            if not t.done():
-                t.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
-        pool.shutdown(wait=False, cancel_futures=True)
-
-        for sub in ["frames_tmp", "concat_tmp"]:
-            p = episode_dir / sub
-            if p.exists():
-                shutil.rmtree(p, ignore_errors=True)
-        for leftover in episode_dir.glob("voice_*.mp3"):
-            leftover.unlink(missing_ok=True)
+    return data
