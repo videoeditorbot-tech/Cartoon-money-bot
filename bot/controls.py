@@ -1,5 +1,5 @@
 """
-bot/controls.py — زر إيقاف الفيديو + رفع/إدارة الأصول من تليجرام.
+bot/controls.py — أزرار إيقاف/إيقاف مؤقت الفيديو + رفع/إدارة الأصول من تليجرام.
 مكتوب لـ python-telegram-bot v20+.
 
 متغير بيئة اختياري:
@@ -26,7 +26,9 @@ from pipeline.story_pipeline import run_cartoon_episode_pipeline
 
 ASSETS_DIR = os.getenv("ASSETS_DIR", "assets")
 ADMIN_IDS = {int(x) for x in os.getenv("ADMIN_IDS", "").replace(" ", "").split(",") if x.isdigit()}
-STOP_KB = InlineKeyboardMarkup([[InlineKeyboardButton("⏹ إيقاف الفيديو", callback_data="stop_job")]])
+STOP_BTN = InlineKeyboardButton("⏹ إيقاف الفيديو", callback_data="stop_job")
+PAUSE_KB = InlineKeyboardMarkup([[InlineKeyboardButton("⏸ إيقاف مؤقت", callback_data="pause_job"), STOP_BTN]])
+RESUME_KB = InlineKeyboardMarkup([[InlineKeyboardButton("▶️ استئناف", callback_data="resume_job"), STOP_BTN]])
 
 HELP_ASSETS = (
     "📁 رفع أصول: ابعت الملف *كـ File/Document* (عشان الشفافية متضيعش) مع كابشن:\n"
@@ -53,6 +55,7 @@ class JobManager:
     def __init__(self):
         self.task: asyncio.Task | None = None
         self.cancel_event = threading.Event()
+        self.pause_event = threading.Event()
         self.topic = ""
         self.started = 0.0
 
@@ -60,13 +63,21 @@ class JobManager:
     def busy(self) -> bool:
         return self.task is not None and not self.task.done()
 
+    @property
+    def paused(self) -> bool:
+        return self.busy and self.pause_event.is_set()
+
+    def _kb(self) -> InlineKeyboardMarkup:
+        return RESUME_KB if self.paused else PAUSE_KB
+
     async def start(self, update: Update, topic: str, vault=None, **pipeline_kwargs):
         if self.busy:
-            await update.message.reply_text(f"⏳ فيه فيديو شغال دلوقتي: {self.topic}", reply_markup=STOP_KB)
+            await update.message.reply_text(f"⏳ فيه فيديو شغال دلوقتي: {self.topic}", reply_markup=self._kb())
             return
         self.topic, self.started = topic, time.monotonic()
         self.cancel_event = threading.Event()
-        status = await update.message.reply_text(f"🚀 بدأت إنتاج: {topic}", reply_markup=STOP_KB)
+        self.pause_event = threading.Event()
+        status = await update.message.reply_text(f"🚀 بدأت إنتاج: {topic}", reply_markup=self._kb())
         self.task = asyncio.create_task(
             self._runner(update, status, topic, vault, pipeline_kwargs), name="video_job"
         )
@@ -79,14 +90,14 @@ class JobManager:
                 return
             last["text"] = msg
             try:
-                await status.edit_text(msg, reply_markup=STOP_KB)
+                await status.edit_text(msg, reply_markup=self._kb())
             except Exception:  # noqa: BLE001
                 pass
 
         try:
             result = await run_cartoon_episode_pipeline(
                 topic=topic, vault=vault, on_progress=on_progress,
-                cancel_event=self.cancel_event, assets_dir=ASSETS_DIR, **kwargs,
+                cancel_event=self.cancel_event, pause_event=self.pause_event, assets_dir=ASSETS_DIR, **kwargs,
             )
             await status.edit_text(f"✅ خلص: {result['title']} ({result['total_scenes']} مشهد)")
             parts = [Path(p) for p in result.get("final_parts") or [result["final_video_path"]]]
@@ -132,8 +143,47 @@ class JobManager:
         if not self.busy:
             return False
         self.cancel_event.set()
+        self.pause_event.clear()
         self.task.cancel()
         return True
+
+    def pause(self) -> bool:
+        if not self.busy or self.pause_event.is_set():
+            return False
+        self.pause_event.set()
+        return True
+
+    def resume(self) -> bool:
+        if not self.busy or not self.pause_event.is_set():
+            return False
+        self.pause_event.clear()
+        return True
+
+    async def on_pause_button(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        q = update.callback_query
+        if not is_admin(update):
+            await q.answer("مش مسموحلك توقف الفيديو", show_alert=True)
+            return
+        resuming = q.data == "resume_job"
+        ok = self.resume() if resuming else self.pause()
+        await q.answer(("▶️ تم الاستئناف" if resuming else "⏸ هيقف عند أقرب نقطة") if ok else "مفيش فيديو شغال")
+        try:  # بدّل الزر فوراً بين إيقاف مؤقت / استئناف
+            await q.edit_message_reply_markup(reply_markup=self._kb())
+        except Exception:  # noqa: BLE001
+            pass
+
+    async def on_pause_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        if not is_admin(update):
+            return
+        ok = self.pause()
+        await update.message.reply_text(
+            "⏸ هيقف مؤقتاً عند أقرب نقطة. /resume للاستئناف." if ok
+            else ("الفيديو واقف مؤقتاً بالفعل." if self.paused else "مفيش فيديو شغال دلوقتي."))
+
+    async def on_resume_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        if not is_admin(update):
+            return
+        await update.message.reply_text("▶️ تم الاستئناف." if self.resume() else "مفيش فيديو واقف مؤقتاً.")
 
     async def on_stop_button(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         q = update.callback_query
@@ -214,7 +264,10 @@ async def cmd_delasset(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ============================================================ تسجيل في البوت
 def register(app, jobs: JobManager):
     app.add_handler(CallbackQueryHandler(jobs.on_stop_button, pattern="^stop_job$"))
+    app.add_handler(CallbackQueryHandler(jobs.on_pause_button, pattern="^(pause_job|resume_job)$"))
     app.add_handler(CommandHandler("stop", jobs.on_stop_command))
+    app.add_handler(CommandHandler("pause", jobs.on_pause_command))
+    app.add_handler(CommandHandler("resume", jobs.on_resume_command))
     app.add_handler(CommandHandler("assets", cmd_assets))
     app.add_handler(CommandHandler("delasset", cmd_delasset))
     app.add_handler(
