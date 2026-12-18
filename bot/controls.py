@@ -7,6 +7,7 @@ bot/controls.py — أزرار إيقاف/إيقاف مؤقت الفيديو + �
   ASSETS_DIR=assets
 """
 import asyncio
+import json
 import os
 import tempfile
 import threading
@@ -29,6 +30,33 @@ ADMIN_IDS = {int(x) for x in os.getenv("ADMIN_IDS", "").replace(" ", "").split("
 STOP_BTN = InlineKeyboardButton("⏹ إيقاف الفيديو", callback_data="stop_job")
 PAUSE_KB = InlineKeyboardMarkup([[InlineKeyboardButton("⏸ إيقاف مؤقت", callback_data="pause_job"), STOP_BTN]])
 RESUME_KB = InlineKeyboardMarkup([[InlineKeyboardButton("▶️ استئناف", callback_data="resume_job"), STOP_BTN]])
+
+# ---- حالة الحلقة الجارية: بتتحفظ عشان /continue يكمّل بعد أي restart أو drop للسيرفر ----
+JOB_STATE = Path("temp") / "job_state.json"
+
+
+def save_job_state(chat_id: int, topic: str, kwargs: dict) -> None:
+    try:
+        JOB_STATE.parent.mkdir(parents=True, exist_ok=True)
+        safe = {k: v for k, v in kwargs.items() if isinstance(v, (str, int, float, bool)) and k != "resume"}
+        tmp = JOB_STATE.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"chat_id": chat_id, "topic": topic, "kwargs": safe}, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, JOB_STATE)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def load_job_state() -> dict | None:
+    try:
+        st = json.loads(JOB_STATE.read_text(encoding="utf-8"))
+        return st if st.get("topic") and (Path("temp") / "current_episode").exists() else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def clear_job_state() -> None:
+    JOB_STATE.unlink(missing_ok=True)
+
 
 HELP_ASSETS = (
     "📁 رفع أصول: ابعت الملف *كـ File/Document* (عشان الشفافية متضيعش) مع كابشن:\n"
@@ -75,6 +103,8 @@ class JobManager:
             await update.message.reply_text(f"⏳ فيه فيديو شغال دلوقتي: {self.topic}", reply_markup=self._kb())
             return
         self.topic, self.started = topic, time.monotonic()
+        if update.effective_chat:
+            save_job_state(update.effective_chat.id, topic, pipeline_kwargs)
         self.cancel_event = threading.Event()
         self.pause_event = threading.Event()
         status = await update.message.reply_text(f"🚀 بدأت إنتاج: {topic}", reply_markup=self._kb())
@@ -125,6 +155,7 @@ class JobManager:
                     "(list.txt فيه سطر `file 'اسم_الجزء.mp4'` لكل جزء بالترتيب)")
             # امسح النسخة المحلية بس لو اتبعتت أو اتحفظت في المخزن
             if sent == len(parts) or result.get("vault_record"):
+                clear_job_state()  # خلصت وانبعتت: مفيش حاجة تتكمّل
                 for part in parts:
                     part.unlink(missing_ok=True)
                 Path(result["final_video_path"]).unlink(missing_ok=True)
@@ -142,6 +173,7 @@ class JobManager:
     def stop(self) -> bool:
         if not self.busy:
             return False
+        clear_job_state()  # إيقاف متعمَّد: ما نسألش عن استكمال بعدين
         self.cancel_event.set()
         self.pause_event.clear()
         self.task.cancel()
