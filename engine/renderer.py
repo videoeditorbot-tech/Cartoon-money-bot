@@ -1,4 +1,5 @@
 import math
+import os
 import subprocess
 import tempfile
 from functools import lru_cache
@@ -289,6 +290,7 @@ def render_scene(
     else:
         cmd += ["-map", "0:v", "-map", "1:a"]
     cmd += [
+        "-threads", os.getenv("FFMPEG_THREADS", "2"),
         "-c:v", "libx264", "-preset", preset, "-crf", str(crf), "-tune", "animation",
         "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "96k", "-ar", "44100", "-ac", "1", "-shortest", output_mp4,
     ]
@@ -340,8 +342,11 @@ def render_scene(
 
         if rc != 0 or broken:
             err_file.seek(0)
-            msg = err_file.read().decode("utf-8", "ignore")[-600:]
-            raise RuntimeError(f"ffmpeg فشل في المشهد {scene.get('id')}: {msg}")
+            msg = err_file.read().decode("utf-8", "ignore")[-600:].strip()
+            if not msg:
+                msg = (f"ffmpeg اتقفل فجأة من غير رسالة (كود {rc}). غالباً السيرفر قتله بسبب نقص الرامات — "
+                       "قلّل RENDER_WORKERS إلى 1 و RENDER_RES إلى 854x480.")
+            raise RuntimeError(f"ffmpeg فشل في المشهد {scene.get('id')}: {msg or f'كود {rc}'}")
         return output_mp4
 
     finally:
