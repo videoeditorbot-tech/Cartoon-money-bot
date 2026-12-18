@@ -15,11 +15,28 @@ def _thinking_off(model_name: str) -> dict:
     return {}
 
 
+def _normalize_model(name: str) -> str:
+    """ينضّف اسم الموديل: بيشيل المسافات/الكوتيشن و 'models/' ويحوّل 'Gemini 3.5 Flash-Lite' إلى 'gemini-3.5-flash-lite'."""
+    n = (name or "").strip().strip("\"'`").strip().lower()
+    n = re.sub(r"\s+", "-", n)
+    if n.startswith("models/"):
+        n = n[len("models/"):]
+    return re.sub(r"[^a-z0-9._-]", "", n)
+
+
+DEFAULT_MODEL = "gemini-3.5-flash-lite"
+DEFAULT_FALLBACKS = "gemini-flash-lite-latest,gemini-flash-latest"
+
+
 def model_chain() -> list[str]:
     """الموديل الأساسي ثم البدائل (لو الأساسي مضغوط). غيّرهم بـ GEMINI_MODEL و GEMINI_FALLBACK_MODELS (مفصولين بفاصلة)."""
-    main = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
-    fb = os.environ.get("GEMINI_FALLBACK_MODELS", "gemini-2.5-flash-lite,gemini-flash-latest")
-    out = [main] + [m.strip() for m in fb.split(",") if m.strip() and m.strip() != main]
+    main = _normalize_model(os.environ.get("GEMINI_MODEL", "")) or DEFAULT_MODEL
+    fb_raw = os.environ.get("GEMINI_FALLBACK_MODELS") or DEFAULT_FALLBACKS
+    out = [main]
+    for m in fb_raw.split(","):
+        m = _normalize_model(m)
+        if m and m not in out:
+            out.append(m)
     return out
 
 
@@ -36,6 +53,8 @@ def classify_gemini_error(e: Exception) -> tuple[str, str]:
         return "fatal", f"مفتاح GEMINI_API_KEY مش شغال أو مش مسموح ({code})"
     if code == 404:
         return "model", "الموديل مش متاح"
+    if code == 400 and ("model" in msg.lower() and ("disallowed" in msg.lower() or "invalid url" in msg.lower())):
+        return "model", "اسم الموديل غير صالح"
     if code == 400:
         return "fatal", f"طلب غير صالح (400): {msg[:160]}"
     if code == 429:
