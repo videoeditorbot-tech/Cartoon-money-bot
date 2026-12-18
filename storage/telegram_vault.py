@@ -7,6 +7,8 @@ from pathlib import Path
 from telegram import Bot
 from telegram.error import RetryAfter, TimedOut, NetworkError
 
+from engine.compress import compress_video, LIMIT_MB
+
 MAX_BOT_UPLOAD = 49 * 1024 * 1024  # حد رفع البوتات 50MB
 
 
@@ -158,6 +160,12 @@ class TelegramVaultManager:
         path = Path(file_path)
         if not path.exists():
             raise FileNotFoundError(f"الملف غير موجود: {file_path}")
+        # فيديو أكبر من 20MB يتضغط الأول عشان نقدر نحمّله تاني من المخزن (حد getFile للبوتات)
+        if path.suffix.lower() in (".mp4", ".mov", ".mkv") and path.stat().st_size > LIMIT_MB * 1024 * 1024:
+            try:
+                await asyncio.get_running_loop().run_in_executor(None, compress_video, str(path))
+            except Exception:  # noqa: BLE001
+                pass
         if path.stat().st_size > MAX_BOT_UPLOAD:
             raise ValueError(f"الملف {path.name} أكبر من حد رفع البوتات (50MB).")
 
