@@ -20,6 +20,7 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "/video <فكرة القصة> — توليد حلقة كرتون طويلة\n"
         "/stop — إيقاف الفيديو الجاري\n"
         "/status — حالة السيرفر\n"
+        "/compress — ضغط أي فيديو أكبر من 20MB على السيرفر\n"
         "/assets — عرض/رفع/حذف الأصول (خلفيات، شخصيات، مؤثرات)"
     )
 
@@ -89,6 +90,33 @@ async def index_upload(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await update.message.reply_text(f"❌ ملف الفهرس مش سليم: {str(e)[:120]}")
 
 
+async def compress_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/compress — يضغط أي فيديو متخزن على السيرفر (في temp) أكبر من 20MB."""
+    if not is_admin(update):
+        await update.message.reply_text("⛔ مش مسموحلك.")
+        return
+    if jobs.busy:
+        await update.message.reply_text("⏳ فيه فيديو بيتنتج دلوقتي، استنى لما يخلص (الضغط أوتوماتيك في آخره).")
+        return
+    import asyncio
+    from pathlib import Path
+    from engine.compress import compress_video, LIMIT_MB
+
+    big = [p for p in Path("temp").rglob("*.mp4") if p.stat().st_size > LIMIT_MB * 1024 * 1024]
+    if not big:
+        await update.message.reply_text(f"✅ مفيش فيديو أكبر من {LIMIT_MB:.0f}MB على السيرفر.")
+        return
+    lines = []
+    for p in big:
+        before = p.stat().st_size / 1048576
+        try:
+            await asyncio.get_running_loop().run_in_executor(None, compress_video, str(p))
+            lines.append(f"• {p.name}: {before:.0f}MB ← {p.stat().st_size / 1048576:.1f}MB")
+        except Exception as e:  # noqa: BLE001
+            lines.append(f"• {p.name}: فشل ({str(e)[:80]})")
+    await update.message.reply_text("🗜️ نتيجة الضغط:\n" + "\n".join(lines))
+
+
 def main() -> None:
     token = os.environ.get("TELEGRAM_BOT_TOKEN")
     if not token:
@@ -98,6 +126,7 @@ def main() -> None:
     app.add_handler(CommandHandler("start", start_cmd))
     app.add_handler(CommandHandler("status", status_cmd))
     app.add_handler(CommandHandler("video", video_cmd))
+    app.add_handler(CommandHandler("compress", compress_cmd))
     app.add_handler(MessageHandler(filters.Document.ALL, index_upload), group=1)  # group مختلف عشان ما يتعارضش مع رفع الأصول
     register(app, jobs)  # /stop + زر الإيقاف + /assets + /delasset + رفع الأصول
 
