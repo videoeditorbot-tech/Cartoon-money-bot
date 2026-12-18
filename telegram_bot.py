@@ -1,0 +1,84 @@
+import os
+
+from telegram import Update
+from telegram.ext import Application, CommandHandler, ContextTypes
+
+from bot.controls import JobManager, is_admin, register
+from storage.telegram_vault import TelegramVaultManager
+
+jobs = JobManager()
+
+
+def parse_vault_chat_ids() -> list[str]:
+    raw = os.environ.get("VAULT_CHAT_IDS", "")
+    return [x.strip() for x in raw.split(",") if x.strip()]
+
+
+async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await update.message.reply_text(
+        "أهلاً بك! بوت إنتاج فيديوهات الكرتون جاهز.\n\n"
+        "/video <فكرة القصة> — توليد حلقة كرتون طويلة\n"
+        "/stop — إيقاف الفيديو الجاري\n"
+        "/status — حالة السيرفر\n"
+        "/assets — عرض/رفع/حذف الأصول (خلفيات، شخصيات، مؤثرات)"
+    )
+
+
+async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if jobs.busy:
+        import time
+        mins = int((time.monotonic() - jobs.started) // 60)
+        state = f"مشغول بإنتاج: {jobs.topic} (من {mins} دقيقة)"
+    else:
+        state = "متاح"
+    await update.message.reply_text(
+        f"📊 الحالة الحالية:\n"
+        f"• التنفيذ الآن: {state}\n"
+        f"• عدد جروبات/قنوات التخزين المربوطة: {len(parse_vault_chat_ids())}"
+    )
+
+
+async def video_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_admin(update):
+        await update.message.reply_text("⛔ مش مسموحلك تشغّل إنتاج الفيديو.")
+        return
+
+    topic = " ".join(context.args).strip()
+    if not topic:
+        await update.message.reply_text("اكتب فكرة القصة بعد الأمر، مثال:\n/video شاب فتح طرد بالخطأ وغير حياته")
+        return
+
+    bot_token = os.environ.get("VAULT_BOT_TOKEN") or os.environ.get("TELEGRAM_BOT_TOKEN", "")
+    vault_ids = parse_vault_chat_ids()
+    vault = TelegramVaultManager(bot_token=bot_token, vault_chat_ids=vault_ids) if (bot_token and vault_ids) else None
+
+    # الإنتاج بيشتغل كـ background task، فالـ handler بيرجع فوراً وزر/أمر الإيقاف يفضلوا شغالين
+    await jobs.start(
+        update,
+        topic,
+        vault=vault,
+        total_parts=int(os.environ.get("TOTAL_PARTS", "4")),
+        scenes_per_part=int(os.environ.get("SCENES_PER_PART", "22")),
+        work_dir="temp",
+        voice=os.environ.get("TTS_VOICE", "ar-EG-SalmaNeural"),
+        archive_scenes_to_vault=os.environ.get("ARCHIVE_SCENES", "false").lower() == "true",
+    )
+
+
+def main() -> None:
+    token = os.environ.get("TELEGRAM_BOT_TOKEN")
+    if not token:
+        raise ValueError("TELEGRAM_BOT_TOKEN غير مضبوط.")
+
+    app = Application.builder().token(token).build()
+    app.add_handler(CommandHandler("start", start_cmd))
+    app.add_handler(CommandHandler("status", status_cmd))
+    app.add_handler(CommandHandler("video", video_cmd))
+    register(app, jobs)  # /stop + زر الإيقاف + /assets + /delasset + رفع الأصول
+
+    print("Bot is running...")
+    app.run_polling(allowed_updates=Update.ALL_TYPES)
+
+
+if __name__ == "__main__":
+    main()
