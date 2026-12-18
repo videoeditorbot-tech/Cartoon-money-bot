@@ -65,14 +65,24 @@ async def video_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await update.message.reply_text("اكتب فكرة القصة بعد الأمر، مثال:\n/video شاب فتح طرد بالخطأ وغير حياته")
         return
 
-    bot_token = os.environ.get("VAULT_BOT_TOKEN") or os.environ.get("TELEGRAM_BOT_TOKEN", "")
-    vault_ids = parse_vault_chat_ids()
-    vault = TelegramVaultManager(bot_token=bot_token, vault_chat_ids=vault_ids) if (bot_token and vault_ids) else None
-
     await safe_reply(update.message, "⏳ استلمت الفكرة، بجهّز الإنتاج...")
 
-    # الإنتاج بيشتغل كـ background task، فالـ handler بيرجع فوراً وزر/أمر الإيقاف يفضلوا شغالين
     try:
+        bot_token = os.environ.get("VAULT_BOT_TOKEN") or os.environ.get("TELEGRAM_BOT_TOKEN", "")
+        vault_ids = parse_vault_chat_ids()
+        vault = None
+        if bot_token and vault_ids:
+            try:
+                vault = TelegramVaultManager(bot_token=bot_token, vault_chat_ids=vault_ids)
+            except Exception as e:  # noqa: BLE001
+                log.exception("vault init failed")
+                await safe_reply(
+                    update.message,
+                    f"⚠️ المخزن (VAULT_CHAT_IDS) فيه مشكلة: {str(e)[:200]}\n"
+                    "هكمّل من غير تخزين خارجي. لازم الـ IDs تكون أرقام زي -1001234567890."
+                )
+
+        # الإنتاج بيشتغل كـ background task، فالـ handler بيرجع فوراً وزر/أمر الإيقاف يفضلوا شغالين
         await jobs.start(
             update,
             topic,
@@ -90,6 +100,12 @@ async def video_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     log.error("Unhandled exception", exc_info=context.error)
+    msg = getattr(update, "effective_message", None)
+    if msg:
+        try:
+            await msg.reply_text(f"❌ خطأ: {type(context.error).__name__}: {str(context.error)[:300]}")
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def main() -> None:
