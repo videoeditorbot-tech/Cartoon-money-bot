@@ -1,7 +1,10 @@
 import asyncio
 import concurrent.futures
 import math
+import os
+import random
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -26,26 +29,92 @@ def _run_async(coro) -> None:
         pool.submit(asyncio.run, coro).result()
 
 
+# أقصى عدد اتصالات edge-tts في نفس الوقت (الكتير بيخلّي مايكروسوفت تقفل الاتصال: close code 1006)
+_TTS_LIMIT = threading.BoundedSemaphore(max(1, int(os.getenv("EDGE_TTS_MAX", "2"))))
+_FALLBACK_VOICES = ["ar-EG-SalmaNeural", "ar-SA-HamedNeural"]
+
+# قاطع الدايرة: لو edge-tts فشل في مشهدين ورا بعض، نشغّل gTTS مباشرة لفترة (من غير ما نضيّع دقايق انتظار في كل مشهد)
+_state_lock = threading.Lock()
+_edge_fail_streak = 0
+_edge_dead_until = 0.0
+_EDGE_COOLDOWN = int(os.getenv("EDGE_TTS_COOLDOWN", "600"))  # ثواني
+
+
+def edge_is_dead() -> bool:
+    return time.time() < _edge_dead_until
+
+
+def _provider() -> str:
+    return os.getenv("TTS_PROVIDER", "auto").strip().lower()  # auto | edge | gtts
+
+
+def _gtts_fallback(text: str, output_mp3: str) -> bool:
+    """Google TTS (pip install gTTS): بديل لو edge-tts مقفول أو محظور على الاستضافة."""
+    try:
+        from gtts import gTTS  # type: ignore
+    except Exception:  # noqa: BLE001
+        return False
+    for attempt in range(3):
+        try:
+            gTTS(text=text, lang="ar").save(output_mp3)
+            p = Path(output_mp3)
+            if p.exists() and p.stat().st_size > 0:
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+        Path(output_mp3).unlink(missing_ok=True)
+        time.sleep(1.5 * (attempt + 1) + random.uniform(0, 1))
+    return False
+
+
 def generate_narration(
     text: str,
     output_mp3: str,
     voice: str = "ar-EG-ShakirNeural",
     rate: str = "+5%",
-    retries: int = 3,
+    retries: int | None = None,
 ) -> str:
-    """توليد ملف صوتي للتعليق مع إعادة محاولة (edge-tts أحياناً بيفشل فشل مؤقت)."""
+    """
+    توليد ملف صوتي للتعليق:
+      1) edge-tts بالصوت المطلوب (حد أقصى للاتصالات المتزامنة + انتظار تصاعدي)؛ بعد كام محاولة بيجرّب أصوات عربية بديلة.
+      2) لو فشل: gTTS (Google) يكمّل المشهد.
+      3) لو edge-tts فشل في مشهدين ورا بعض، بنعتبره واقع (EDGE_TTS_COOLDOWN ثانية) ونروح لـ gTTS على طول.
+      TTS_PROVIDER=gtts لإجبار Google في كل المشاهد (صوت ثابت)، edge لإيقاف البدائل.
+    """
+    global _edge_fail_streak, _edge_dead_until
     clean_text = (text or "").strip() or "لحظة حاسمة في القصة."
+    mode = _provider()
+    allow_fb = os.getenv("TTS_ALLOW_FALLBACK", "true").strip().lower() in ("1", "true", "yes", "on")
+
+    if mode == "gtts" or (mode == "auto" and allow_fb and edge_is_dead()):
+        if _gtts_fallback(clean_text, output_mp3):
+            return output_mp3
+
+    retries = retries or (4 if (mode == "auto" and allow_fb) else 7)
+    voices = [voice] + ([v for v in _FALLBACK_VOICES if v != voice] if allow_fb else [])
     last_err: Exception | None = None
     for attempt in range(retries):
+        v = voices[0] if attempt < 2 else voices[(attempt - 1) % len(voices)]
         try:
-            _run_async(_synthesize_async(clean_text, output_mp3, voice, rate))
+            with _TTS_LIMIT:
+                _run_async(_synthesize_async(clean_text, output_mp3, v, rate))
             p = Path(output_mp3)
             if p.exists() and p.stat().st_size > 0:
+                with _state_lock:
+                    _edge_fail_streak = 0
                 return output_mp3
             last_err = RuntimeError("ملف الصوت فاضي")
         except Exception as e:  # noqa: BLE001
             last_err = e
-        time.sleep(1.5 * (attempt + 1))
+        Path(output_mp3).unlink(missing_ok=True)
+        time.sleep(min(2 ** (attempt + 1), 12) + random.uniform(0, 1.5))
+
+    with _state_lock:
+        _edge_fail_streak += 1
+        if _edge_fail_streak >= 2:
+            _edge_dead_until = time.time() + _EDGE_COOLDOWN
+    if mode != "edge" and allow_fb and _gtts_fallback(clean_text, output_mp3):
+        return output_mp3
     raise RuntimeError(f"فشل توليد الصوت بعد {retries} محاولات: {last_err}")
 
 
