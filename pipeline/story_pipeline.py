@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Callable, Awaitable
 
 from engine.assets_manager import ensure_scene_assets
-from engine.script_gen import (finalize_scenes, generate_outline, generate_story_part, model_chain,
+from engine.script_gen import (discover_models, finalize_scenes, generate_outline, generate_story_part, model_chain,
                                classify_gemini_error)
 from engine.voice_and_concat import generate_narration, concat_scene_videos, split_for_telegram
 from engine.renderer import render_scene
@@ -161,32 +161,52 @@ async def run_cartoon_episode_pipeline(
             await notify(f"⚠️ تعذّر ضغط الفيديو: {str(e)[:120]}")
 
     async def gemini_retry(label: str, func, **kwargs):
-        """يشغّل دالة Gemini مع تبديل الموديلات عند 503/429 وانتظار تصاعدي بعد كل لفة كاملة."""
+        """يشغّل دالة Gemini: 404 → يكتشف الموديلات المتاحة فعلاً على المفتاح ويشيل الميّت؛ 503/429 → يبدّل موديل وينتظر تصاعدياً."""
         chain, midx, fails, cycles, last_err = model_chain(), 0, 0, 0, None
-        for attempt in range(9):
+        dead: set[str] = set()
+        discovered = False
+        for attempt in range(12):
             try:
                 return await run_blocking(func, model_name=chain[midx], **kwargs)
             except Exception as e:  # noqa: BLE001
                 last_err = e
                 kind, why = classify_gemini_error(e)
-                if kind == "fatal" or attempt == 8:
+                if kind == "fatal" or attempt == 11:
                     break
+                if kind == "model":
+                    dead.add(chain[midx])
+                    if not discovered:
+                        discovered = True
+                        try:
+                            found = await run_blocking(discover_models)
+                        except Exception:  # noqa: BLE001
+                            found = []
+                        alive = [m for m in found if m not in dead]
+                        if alive:
+                            chain, midx, fails = alive, 0, 0
+                            await notify(f"🔎 الموديل {', '.join(sorted(dead))} مش متاح. هستخدم المتاح على مفتاحك: {', '.join(alive[:4])}")
+                            continue
+                    chain = [m for m in chain if m not in dead]
+                    if not chain:
+                        break
+                    midx %= len(chain)
+                    await asyncio.sleep(1)
+                    continue
                 fails += 1
-                if kind in ("model", "backoff") or fails >= 2:
+                if kind == "backoff" or fails >= 2:
                     midx = (midx + 1) % len(chain)
                     fails = 0
-                if kind == "model":
-                    wait = 1
-                elif kind == "quick":
+                if kind == "quick":
                     wait = 3
                 elif midx != 0:
                     wait = 3
                 else:
                     wait = min(10 * 2 ** cycles, 60)
                     cycles += 1
-                await notify(f"⏳ تعذّر {label}: {why}\nإعادة المحاولة بعد {wait}ث ({attempt + 2}/9) — الموديل: {chain[midx]}")
+                await notify(f"⏳ تعذّر {label}: {why}\nإعادة المحاولة بعد {wait}ث ({attempt + 2}/12) — الموديل: {chain[midx]}")
                 await asyncio.sleep(wait)
-        raise RuntimeError(f"فشل {label}: {last_err}")
+        extra = f" (موديلات مش متاحة: {', '.join(sorted(dead))})" if dead else ""
+        raise RuntimeError(f"فشل {label}: {last_err}{extra}")
 
     all_scenes: list[dict] = []
     outline: dict | None = None
