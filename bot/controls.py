@@ -8,7 +8,9 @@ bot/controls.py — زر إيقاف الفيديو + رفع/إدارة الأص�
 """
 import asyncio
 import html
+import json
 import os
+import shutil
 import tempfile
 import threading
 import time
@@ -45,10 +47,16 @@ def is_admin(update: Update) -> bool:
 
 
 # ============================================================ إدارة الفيديو الجاري
+STATE_FILE = Path(os.getenv("STATE_DIR", "temp")) / "job_state.json"
+
+
 class JobManager:
     """
     فيديو واحد في المرة. الـ pipeline بيشتغل كـ background task (مش جوه الـ handler)
     عشان زر الإيقاف والأوامر التانية تفضل شغالة أثناء الإنتاج.
+
+    الاستكمال: الطلب بيتحفظ في STATE_FILE أول ما يبدأ، وبيتمسح بس لو الفيديو خلص
+    أو إنت وقفته بـ /stop. أي إيقاف تاني (restart/crash) بيفضل الطلب محفوظ ويتكمّل.
     """
 
     def __init__(self):
@@ -56,23 +64,74 @@ class JobManager:
         self.cancel_event = threading.Event()
         self.topic = ""
         self.started = 0.0
+        self.user_stopped = False
+
+    # ---------------------------------------------------------- حالة محفوظة
+    @staticmethod
+    def load_state() -> dict | None:
+        try:
+            return json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            return None
+
+    @staticmethod
+    def save_state(state: dict) -> None:
+        STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = STATE_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, STATE_FILE)
+
+    @staticmethod
+    def clear_state() -> None:
+        STATE_FILE.unlink(missing_ok=True)
 
     @property
     def busy(self) -> bool:
         return self.task is not None and not self.task.done()
 
+    # ---------------------------------------------------------- بدء / استكمال
     async def start(self, update: Update, topic: str, vault=None, **pipeline_kwargs):
         if self.busy:
             await update.message.reply_text(f"⏳ فيه فيديو شغال دلوقتي: {self.topic}", reply_markup=STOP_KB)
             return
-        self.topic, self.started = topic, time.monotonic()
+        pending = self.load_state()
+        if pending:
+            await update.message.reply_text(
+                f"⚠️ فيه فيديو متوقف لسه ما خلصش: {pending.get('topic', '')[:80]}\n"
+                "ابعت /resume عشان تكمّله، أو /stop عشان تلغيه وتبدأ واحد جديد."
+            )
+            return
+        state = {
+            "topic": topic,
+            "chat_id": update.effective_chat.id,
+            "kwargs": pipeline_kwargs,
+            "resume_count": 0,
+            "launched_at": time.time(),
+        }
+        self.save_state(state)
+        await self._launch(update.get_bot(), state, vault, resume=False, text=f"🚀 بدأت إنتاج: {topic}")
+
+    async def resume(self, bot, vault=None, text: str = "♻️ بكمّل الفيديو من آخر نقطة وصلت لها...") -> bool:
+        state = self.load_state()
+        if not state or self.busy:
+            return False
+        state["launched_at"] = time.time()
+        self.save_state(state)
+        await self._launch(bot, state, vault, resume=True, text=text)
+        return True
+
+    async def _launch(self, bot, state: dict, vault, resume: bool, text: str):
+        self.topic, self.started = state["topic"], time.monotonic()
         self.cancel_event = threading.Event()
-        status = await update.message.reply_text(f"🚀 بدأت إنتاج: {topic}", reply_markup=STOP_KB)
+        self.user_stopped = False
+        status = await bot.send_message(state["chat_id"], text, reply_markup=STOP_KB)
         self.task = asyncio.create_task(
-            self._runner(update, status, topic, vault, pipeline_kwargs), name="video_job"
+            self._runner(bot, state["chat_id"], status, state["topic"], vault, dict(state["kwargs"]), resume),
+            name="video_job",
         )
 
-    async def _runner(self, update, status, topic, vault, kwargs):
+    # ---------------------------------------------------------- التنفيذ
+    async def _runner(self, bot, chat_id, status, topic, vault, kwargs, resume: bool):
         last = {"text": ""}
 
         async def on_progress(msg: str):
@@ -87,7 +146,7 @@ class JobManager:
         try:
             result = await run_cartoon_episode_pipeline(
                 topic=topic, vault=vault, on_progress=on_progress,
-                cancel_event=self.cancel_event, assets_dir=ASSETS_DIR, **kwargs,
+                cancel_event=self.cancel_event, assets_dir=ASSETS_DIR, resume=resume, **kwargs,
             )
             await status.edit_text(f"✅ خلص: {result['title']} ({result['total_scenes']} مشهد)")
             parts = [Path(p) for p in result.get("final_parts") or [result["final_video_path"]]]
@@ -99,39 +158,58 @@ class JobManager:
                 try:
                     with open(part, "rb") as f:
                         if len(parts) == 1:
-                            await update.message.reply_video(
-                                f, caption=cap, supports_streaming=True,
+                            await bot.send_video(
+                                chat_id, f, caption=cap, supports_streaming=True,
                                 read_timeout=300, write_timeout=300, connect_timeout=30)
                         else:  # أجزاء: كـ ملفات عشان تتحمّل بجودتها الأصلية وتتدمج بعدين
-                            await update.message.reply_document(
-                                f, caption=cap, read_timeout=300, write_timeout=300, connect_timeout=30)
+                            await bot.send_document(
+                                chat_id, f, caption=cap, read_timeout=300, write_timeout=300, connect_timeout=30)
                     sent += 1
                 except Exception as e:  # noqa: BLE001
-                    await update.message.reply_text(f"⚠️ تعذّر إرسال الجزء {n}: {str(e)[:150]}")
+                    await bot.send_message(chat_id, f"⚠️ تعذّر إرسال الجزء {n}: {str(e)[:150]}")
             if len(parts) > 1 and sent:
-                await update.message.reply_text(
+                await bot.send_message(
+                    chat_id,
                     "🧩 الفيديو اتقسّم بسبب حد تليجرام (50MB). لدمج الأجزاء بدون فقد جودة:\n"
                     "ffmpeg -f concat -safe 0 -i list.txt -c copy full.mp4\n"
                     "(list.txt فيه سطر `file 'اسم_الجزء.mp4'` لكل جزء بالترتيب)")
-            # امسح النسخة المحلية بس لو اتبعتت أو اتحفظت في المخزن
+            # الفيديو اتسلّم (أو اتحفظ في المخزن): الطلب خلص، امسح الحالة المحفوظة
             if sent == len(parts) or result.get("vault_record"):
+                self.clear_state()
                 for part in parts:
                     part.unlink(missing_ok=True)
                 Path(result["final_video_path"]).unlink(missing_ok=True)
+            else:
+                await bot.send_message(chat_id, "⚠️ الفيديو جاهز بس ما اتبعتش. ابعت /resume لإعادة الإرسال.")
         except asyncio.CancelledError:
-            try:
-                await status.edit_text("⏹ تم إيقاف الفيديو وتنظيف الملفات المؤقتة.")
-            except Exception:  # noqa: BLE001
-                pass
+            if self.user_stopped:
+                self.clear_state()
+                shutil.rmtree(Path(kwargs.get("work_dir", "temp")) / "current_episode", ignore_errors=True)
+                try:
+                    await status.edit_text("⏹ تم إيقاف الفيديو وتنظيف الملفات المؤقتة.")
+                except Exception:  # noqa: BLE001
+                    pass
+            # غير كده (restart/إيقاف السيرفر): الحالة والتقدّم محفوظين، هيتكمّل عند التشغيل
         except Exception as e:  # noqa: BLE001
             try:
-                await status.edit_text(f"❌ فشل الإنتاج: {str(e)[:300]}")
+                await status.edit_text(
+                    f"❌ فشل الإنتاج: {str(e)[:300]}\n\n"
+                    "التقدّم محفوظ. ابعت /resume لتكمّل من آخر نقطة، أو /stop لإلغاء الطلب."
+                )
             except Exception:  # noqa: BLE001
                 pass
 
     def stop(self) -> bool:
+        """إلغاء نهائي (إيجابي بإرادة المستخدم): بيمسح الحالة المحفوظة كمان."""
+        pending = self.load_state()
         if not self.busy:
+            if pending:
+                self.clear_state()
+                wd = (pending.get("kwargs") or {}).get("work_dir", "temp")
+                shutil.rmtree(Path(wd) / "current_episode", ignore_errors=True)
+                return True
             return False
+        self.user_stopped = True
         self.cancel_event.set()
         self.task.cancel()
         return True
