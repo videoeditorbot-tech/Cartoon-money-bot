@@ -61,7 +61,7 @@ def generate_story_part(
     api_key = os.environ.get("GEMINI_API_KEY")
     if not api_key:
         raise ValueError("GEMINI_API_KEY غير مضبوط في متغيرات البيئة.")
-    model_name = model_name or os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+    model_name = model_name or os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
     assets_dir = assets_dir or os.environ.get("ASSETS_DIR", "assets")
 
     client = genai.Client(api_key=api_key)
@@ -104,16 +104,27 @@ def generate_story_part(
 {"هذا هو الجزء الأخير: اختم القصة بنهاية مرضية أو مفاجأة قوية." if part_number == total_parts else "لا تنهِ القصة؛ اترك الأحداث مفتوحة للجزء التالي."}
 """
 
-    response = client.models.generate_content(
-        model=model_name,
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            system_instruction=system_instruction,
-            response_mime_type="application/json",
-            response_schema=get_response_schema(),
-            temperature=0.8,
-        ),
+    config = types.GenerateContentConfig(
+        system_instruction=system_instruction,
+        response_mime_type="application/json",
+        response_schema=get_response_schema(),
+        temperature=0.8,
     )
+    # لو الموديل اتقفل (404 / no longer available) جرّب البدائل بالترتيب
+    candidates = list(dict.fromkeys([model_name, "gemini-3.5-flash-lite"]))
+    response, last_err = None, None
+    for m in candidates:
+        try:
+            response = client.models.generate_content(model=m, contents=prompt, config=config)
+            break
+        except Exception as e:  # noqa: BLE001
+            last_err = e
+            msg = str(e)
+            if "404" in msg or "NOT_FOUND" in msg or "no longer available" in msg:
+                continue
+            raise
+    if response is None:
+        raise last_err
     if not response.text:
         raise ValueError("Gemini رجّع رد فاضي (غالباً فلتر أمان أو ضغط على الـ API).")
 
