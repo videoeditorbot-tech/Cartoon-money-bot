@@ -3,7 +3,9 @@ import os
 from telegram import Update
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
-from bot.controls import JobManager, is_admin, load_job_state, register
+from telegram.ext import CallbackQueryHandler
+
+from bot.controls import RECOVER_KB, SENDLAST_KB, JobManager, is_admin, load_job_state, register
 from storage.telegram_vault import TelegramVaultManager
 
 jobs = JobManager()
@@ -15,7 +17,7 @@ def parse_vault_chat_ids() -> list[str]:
 
 
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await update.message.reply_text(
+    await update.effective_message.reply_text(
         "أهلاً بك! بوت إنتاج فيديوهات الكرتون جاهز.\n\n"
         "/video <فكرة القصة> — توليد حلقة كرتون طويلة\n"
         "/pause — إيقاف مؤقت، /resume — استئناف\n"
@@ -24,7 +26,8 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "/continue — استكمال حلقة وقفت بسبب restart/وقوع السيرفر\n"
         "/status — حالة السيرفر\n"
         "/compress — ضغط أي فيديو أكبر من 20MB على السيرفر\n"
-        "/assets — عرض/رفع/حذف الأصول (خلفيات، شخصيات، مؤثرات)"
+        "/assets — عرض/رفع/حذف الأصول (خلفيات، شخصيات، مؤثرات)",
+        reply_markup=RECOVER_KB if load_job_state() else SENDLAST_KB,
     )
 
 
@@ -35,7 +38,7 @@ async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         state = f"مشغول بإنتاج: {jobs.topic} (من {mins} دقيقة)"
     else:
         state = "متاح"
-    await update.message.reply_text(
+    await update.effective_message.reply_text(
         f"📊 الحالة الحالية:\n"
         f"• التنفيذ الآن: {state}\n"
         f"• عدد جروبات/قنوات التخزين المربوطة: {len(parse_vault_chat_ids())}"
@@ -44,22 +47,23 @@ async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
 async def video_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_admin(update):
-        await update.message.reply_text("⛔ مش مسموحلك تشغّل إنتاج الفيديو.")
+        await update.effective_message.reply_text("⛔ مش مسموحلك تشغّل إنتاج الفيديو.")
         return
 
     topic = " ".join(context.args).strip()
     if not topic:
-        await update.message.reply_text("اكتب فكرة القصة بعد الأمر، مثال:\n/video شاب فتح طرد بالخطأ وغير حياته")
+        await update.effective_message.reply_text("اكتب فكرة القصة بعد الأمر، مثال:\n/video شاب فتح طرد بالخطأ وغير حياته")
         return
 
     # فيه حلقة ناقصة من قبل restart؟ ما نمسحهاش بالغلط: أول /video بيحذّر، والتاني بيبدأ من الأول
     if not jobs.busy and load_job_state() and not context.user_data.get("confirm_new"):
         context.user_data["confirm_new"] = True
         st = load_job_state()
-        await update.message.reply_text(
+        await update.effective_message.reply_text(
             f"⚠️ فيه حلقة ناقصة: {st['topic'][:80]}\n"
             "• /continue ← تكمّلها من آخر نقطة (من غير ما تعيد المشاهد اللي خلصت)\n"
-            "• أو ابعت /video تاني لو عايز تبدأ حلقة جديدة (الناقصة هتتمسح)."
+            "• أو ابعت /video تاني لو عايز تبدأ حلقة جديدة (الناقصة هتتمسح).",
+            reply_markup=RECOVER_KB,
         )
         return
     context.user_data.pop("confirm_new", None)
@@ -86,21 +90,21 @@ async def _make_vault(update: Update):
     if vault:
         restored = await vault.restore_index_if_needed()  # لو السيرفر اتمسح: رجّع الفهرس من النسخة المثبّتة
         if restored:
-            await update.message.reply_text(f"♻️ اتسترجع فهرس المخزن من النسخة الاحتياطية ({restored} ملف).")
+            await update.effective_message.reply_text(f"♻️ اتسترجع فهرس المخزن من النسخة الاحتياطية ({restored} ملف).")
     return vault
 
 
 async def continue_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """/continue — يكمّل حلقة وقفت (restart/drop) من آخر نقطة محفوظة: مشاهد جاهزة أو فيديو نهائي جاهز للضغط/الإرسال."""
     if not is_admin(update):
-        await update.message.reply_text("⛔ مش مسموحلك.")
+        await update.effective_message.reply_text("⛔ مش مسموحلك.")
         return
     if jobs.busy:
-        await update.message.reply_text("⏳ فيه فيديو شغال دلوقتي.")
+        await update.effective_message.reply_text("⏳ فيه فيديو شغال دلوقتي.")
         return
     st = load_job_state()
     if not st:
-        await update.message.reply_text("مفيش حلقة ناقصة أكمّلها.")
+        await update.effective_message.reply_text("مفيش حلقة ناقصة أكمّلها.")
         return
     kwargs = {**_job_kwargs(), **st.get("kwargs", {})}  # نفس إعدادات الحلقة الأصلية (عدد الأجزاء/المشاهد)
     kwargs["resume"] = True
@@ -112,10 +116,10 @@ async def sendlast_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     """/sendlast — يدوّر على آخر فيديو مدموج على السيرفر (حتى لو الحلقة وقفت)، يضغطه/يقسّمه لو لازم ويبعته.
     لو مفيش مدموج بس فيه مشاهد جاهزة، بيدمجها الأول."""
     if not is_admin(update):
-        await update.message.reply_text("⛔ مش مسموحلك.")
+        await update.effective_message.reply_text("⛔ مش مسموحلك.")
         return
     if jobs.busy:
-        await update.message.reply_text("⏳ فيه فيديو شغال دلوقتي، استنى لما يخلص.")
+        await update.effective_message.reply_text("⏳ فيه فيديو شغال دلوقتي، استنى لما يخلص.")
         return
     import asyncio
     from pathlib import Path
@@ -124,7 +128,7 @@ async def sendlast_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
     loop = asyncio.get_running_loop()
     ep = Path("temp") / "current_episode"
-    msg = await update.message.reply_text("🔎 بدوّر على الفيديو على السيرفر...")
+    msg = await update.effective_message.reply_text("🔎 بدوّر على الفيديو على السيرفر...")
 
     final = ep / "final_episode.mp4"
     parts = sorted(ep.glob("final_episode_part*.mp4"))
@@ -159,14 +163,27 @@ async def sendlast_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             await msg.edit_text(f"📤 جاري إرسال {n}/{len(to_send)} ({Path(path).stat().st_size / 1048576:.1f}MB)...")
             with open(path, "rb") as f:
                 if len(to_send) == 1:
-                    await update.message.reply_video(f, caption=cap, supports_streaming=True,
+                    await update.effective_message.reply_video(f, caption=cap, supports_streaming=True,
                                                      read_timeout=300, write_timeout=300, connect_timeout=30)
                 else:
-                    await update.message.reply_document(f, caption=cap,
+                    await update.effective_message.reply_document(f, caption=cap,
                                                         read_timeout=300, write_timeout=300, connect_timeout=30)
         await msg.edit_text(f"✅ اتبعت {len(to_send)} ملف. الملفات لسه على السيرفر لحد ما تبدأ حلقة جديدة.")
     except Exception as e:  # noqa: BLE001
         await msg.edit_text(f"❌ فشل: {str(e)[:250]}")
+
+
+async def on_recover_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """الأزرار: ▶️ استكمال الحلقة / 📤 ابعت الفيديو المجمع (نفس /continue و /sendlast)."""
+    q = update.callback_query
+    if not is_admin(update):
+        await q.answer("مش مسموحلك", show_alert=True)
+        return
+    await q.answer("تمام، جاري التنفيذ...")
+    if q.data == "do_continue":
+        await continue_cmd(update, context)
+    else:
+        await sendlast_cmd(update, context)
 
 
 async def on_startup(app: Application) -> None:
@@ -178,6 +195,7 @@ async def on_startup(app: Application) -> None:
         await app.bot.send_message(
             st["chat_id"],
             f"♻️ السيرفر اتعمله restart وفيه حلقة ناقصة: {st['topic'][:80]}\nابعت /continue عشان أكمّلها من آخر نقطة.",
+            reply_markup=RECOVER_KB,
         )
     except Exception:  # noqa: BLE001
         pass
@@ -197,18 +215,18 @@ async def index_upload(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     await (await context.bot.get_file(doc.file_id)).download_to_drive(custom_path=tmp)
     try:
         n = vault.merge_index_file(tmp)
-        await update.message.reply_text(f"✅ اتدمج الفهرس: {n} ملف جديد (الإجمالي {len(vault.index)}).")
+        await update.effective_message.reply_text(f"✅ اتدمج الفهرس: {n} ملف جديد (الإجمالي {len(vault.index)}).")
     except Exception as e:  # noqa: BLE001
-        await update.message.reply_text(f"❌ ملف الفهرس مش سليم: {str(e)[:120]}")
+        await update.effective_message.reply_text(f"❌ ملف الفهرس مش سليم: {str(e)[:120]}")
 
 
 async def compress_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """/compress — يضغط أي فيديو متخزن على السيرفر (في temp) أكبر من 20MB."""
     if not is_admin(update):
-        await update.message.reply_text("⛔ مش مسموحلك.")
+        await update.effective_message.reply_text("⛔ مش مسموحلك.")
         return
     if jobs.busy:
-        await update.message.reply_text("⏳ فيه فيديو بيتنتج دلوقتي، استنى لما يخلص (الضغط أوتوماتيك في آخره).")
+        await update.effective_message.reply_text("⏳ فيه فيديو بيتنتج دلوقتي، استنى لما يخلص (الضغط أوتوماتيك في آخره).")
         return
     import asyncio
     from pathlib import Path
@@ -216,7 +234,7 @@ async def compress_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
     big = [p for p in Path("temp").rglob("*.mp4") if p.stat().st_size > LIMIT_MB * 1024 * 1024]
     if not big:
-        await update.message.reply_text(f"✅ مفيش فيديو أكبر من {LIMIT_MB:.0f}MB على السيرفر.")
+        await update.effective_message.reply_text(f"✅ مفيش فيديو أكبر من {LIMIT_MB:.0f}MB على السيرفر.")
         return
     lines = []
     for p in big:
@@ -226,7 +244,7 @@ async def compress_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             lines.append(f"• {p.name}: {before:.0f}MB ← {p.stat().st_size / 1048576:.1f}MB")
         except Exception as e:  # noqa: BLE001
             lines.append(f"• {p.name}: فشل ({str(e)[:80]})")
-    await update.message.reply_text("🗜️ نتيجة الضغط:\n" + "\n".join(lines))
+    await update.effective_message.reply_text("🗜️ نتيجة الضغط:\n" + "\n".join(lines))
 
 
 def main() -> None:
@@ -241,6 +259,7 @@ def main() -> None:
     app.add_handler(CommandHandler("compress", compress_cmd))
     app.add_handler(CommandHandler("continue", continue_cmd))
     app.add_handler(CommandHandler("sendlast", sendlast_cmd))
+    app.add_handler(CallbackQueryHandler(on_recover_button, pattern="^do_(continue|sendlast)$"))
     app.add_handler(MessageHandler(filters.Document.ALL, index_upload), group=2)  # group مختلف (2) عشان ما يبلعش رفع الأصول (group=1)
     register(app, jobs)  # /stop + زر الإيقاف + /assets + /delasset + رفع الأصول
 
