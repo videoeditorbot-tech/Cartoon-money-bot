@@ -291,7 +291,7 @@ async def run_cartoon_episode_pipeline(
             previous_tail = narr[-3:]
 
         # تنضيف نهائي: شيل "يتبع"، طابق الخلفية/المؤثر مع الكابشن، كسّر التكرار، وظبّط العدّاد التنازلي
-        finalize_scenes(all_scenes, assets_dir)
+        finalize_scenes(all_scenes, assets_dir, outline=outline)
 
         script_json_path = episode_dir / "script.json"
         script_json_path.write_text(
