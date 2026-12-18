@@ -7,6 +7,45 @@ from google.genai import types
 
 from engine.assets_manager import safe_name, scan_assets
 
+
+def _thinking_off(model_name: str) -> dict:
+    """gemini-2.5-flash بيستخدم 'تفكير' بيبطّأ الرد جداً؛ نقفله عشان السيناريو JSON منظّم أصلاً."""
+    if "2.5-flash" in model_name and "lite" not in model_name and hasattr(types, "ThinkingConfig"):
+        return {"thinking_config": types.ThinkingConfig(thinking_budget=0)}
+    return {}
+
+
+def model_chain() -> list[str]:
+    """الموديل الأساسي ثم البدائل (لو الأساسي مضغوط). غيّرهم بـ GEMINI_MODEL و GEMINI_FALLBACK_MODELS (مفصولين بفاصلة)."""
+    main = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+    fb = os.environ.get("GEMINI_FALLBACK_MODELS", "gemini-2.5-flash-lite,gemini-flash-latest")
+    out = [main] + [m.strip() for m in fb.split(",") if m.strip() and m.strip() != main]
+    return out
+
+
+def pick_model(attempt: int) -> str:
+    chain = model_chain()
+    return chain[min(attempt // 2, len(chain) - 1)]  # محاولتين على كل موديل
+
+
+def classify_gemini_error(e: Exception) -> tuple[str, str]:
+    """يرجّع (نوع, وصف قصير بالعربي). النوع: fatal (وقّف) | model (بدّل الموديل) | quick (جرّب تاني بسرعة) | backoff (استنى)."""
+    code = getattr(e, "code", None) or getattr(e, "status_code", None)
+    msg = str(e)
+    if code in (401, 403) or "API key" in msg and "invalid" in msg.lower():
+        return "fatal", f"مفتاح GEMINI_API_KEY مش شغال أو مش مسموح ({code})"
+    if code == 404:
+        return "model", "الموديل مش متاح"
+    if code == 400:
+        return "fatal", f"طلب غير صالح (400): {msg[:160]}"
+    if code == 429:
+        return "backoff", "تجاوز حد الاستخدام (429)"
+    if code in (500, 502, 503, 504):
+        return "backoff", f"الخدمة مضغوطة ({code})"
+    if isinstance(e, (ValueError, json.JSONDecodeError)):
+        return "quick", f"رد غير صالح: {msg[:80]}"
+    return "backoff", f"{type(e).__name__}: {msg[:100]}"
+
 ALLOWED_EMOTIONS = ["neutral", "talk", "happy", "sad", "shock", "angry", "thinking"]
 ALLOWED_ACTIONS = ["idle", "walk", "idle_shake", "pop_in"]
 ALLOWED_CAMERAS = ["static", "zoom_in_slow", "snap_zoom_face", "pan_right", "pan_left"]
@@ -195,11 +234,12 @@ def generate_story_part(
     known_characters: list[str] | None = None,
     known_backgrounds: list[str] | None = None,
     assets_dir: str | None = None,
+    attempt: int = 0,
 ) -> dict:
     api_key = os.environ.get("GEMINI_API_KEY")
     if not api_key:
         raise ValueError("GEMINI_API_KEY غير مضبوط في متغيرات البيئة.")
-    model_name = model_name or os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+    model_name = model_name or pick_model(attempt)
     assets_dir = assets_dir or os.environ.get("ASSETS_DIR", "assets")
 
     client = genai.Client(api_key=api_key)
@@ -264,6 +304,7 @@ def generate_story_part(
             response_mime_type="application/json",
             response_schema=get_response_schema(),
             temperature=0.8,
+            **_thinking_off(model_name),
         ),
     )
     if not response.text:
