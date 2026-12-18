@@ -1,0 +1,8 @@
+google-genai
+python-telegram-bot>=20.7
+Pillow>=10.1
+edge-tts
+arabic-reshaper
+python-bidi
+arabic-reshaper
+python-bidi

@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+.env
+temp/
+*.mp4
+*.mp3
+# الأصول لازم تترفع على GitHub (الـ sfx بصيغة mp3)
+!assets/sfx/*.mp3
+
+# Secret files
+*.pem
+*.key
+credentials*.json
