@@ -1,10 +1,11 @@
 import math
+import os
 import subprocess
 import tempfile
 from functools import lru_cache
 from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 # دعم النص العربي (اختياري لكن مهم جداً للكابشن): pip install arabic-reshaper python-bidi
 try:
@@ -219,7 +220,9 @@ def _shape(text: str) -> str:
     return text
 
 
-def build_caption_overlay(text: str, canvas_w: int, canvas_h: int, assets_dir: str, y_frac: float = 0.08):
+def build_caption_overlay(text: str, canvas_w: int, canvas_h: int, assets_dir: str, y_frac: float = 0.08,
+                          font_div: int = 20, fill=(255, 220, 60, 255), bg=(15, 15, 20, 210),
+                          max_lines: int = 3, width_frac: float = 0.86):
     """
     يرسم الكابشن مرة واحدة لكل مشهد (RGBA) ويرجع (overlay, (x, y)).
     فيه تقسيم أسطر تلقائي (حد أقصى 3 أسطر) وتشكيل عربي لو المكتبتين موجودتين.
@@ -228,9 +231,9 @@ def build_caption_overlay(text: str, canvas_w: int, canvas_h: int, assets_dir: s
     if not text:
         return None
 
-    font = _get_font(assets_dir, max(20, canvas_h // 20))
+    font = _get_font(assets_dir, max(20, canvas_h // font_div))
     measure = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
-    max_w = int(canvas_w * 0.86)
+    max_w = int(canvas_w * width_frac)
 
     lines: list[str] = []
     cur = ""
@@ -243,7 +246,7 @@ def build_caption_overlay(text: str, canvas_w: int, canvas_h: int, assets_dir: s
             cur = word
     if cur:
         lines.append(cur)
-    lines = lines[:3]
+    lines = lines[:max_lines]
 
     shaped = [_shape(line) for line in lines]
     widths = [int(measure.textlength(s, font=font)) for s in shaped]
@@ -254,15 +257,59 @@ def build_caption_overlay(text: str, canvas_w: int, canvas_h: int, assets_dir: s
 
     overlay = Image.new("RGBA", (ov_w, ov_h), (0, 0, 0, 0))
     d = ImageDraw.Draw(overlay)
-    d.rounded_rectangle([0, 0, ov_w - 1, ov_h - 1], radius=14, fill=(15, 15, 20, 210))
+    d.rounded_rectangle([0, 0, ov_w - 1, ov_h - 1], radius=14, fill=bg)
     for i, (s, lw) in enumerate(zip(shaped, widths)):
-        d.text(((ov_w - lw) // 2, pad_y + i * line_h), s, fill=(255, 220, 60, 255), font=font)
+        d.text(((ov_w - lw) // 2, pad_y + i * line_h), s, fill=fill, font=font)
 
     return overlay, ((canvas_w - ov_w) // 2, int(canvas_h * y_frac))
 
 
 # ---------------------------------------------------------------- countdown
 WALK_SECONDS = 2.5  # الدخول بالمشي بياخد ثواني ثابتة مش طول المشهد كله
+
+
+def _flag(name: str, default: str) -> bool:
+    return os.environ.get(name, default).strip().lower() in ("1", "true", "yes", "on")
+
+
+@lru_cache(maxsize=16)
+def _shadow(w: int, h: int) -> Image.Image:
+    """ظل ناعم تحت رجلين الشخصية (بيحسّسك إنها واقفة على الأرض)."""
+    img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    ImageDraw.Draw(img).ellipse((0, 0, w - 1, h - 1), fill=(0, 0, 0, 100))
+    return img.filter(ImageFilter.GaussianBlur(max(2, h // 4)))
+
+
+@lru_cache(maxsize=4)
+def _vignette_mask(w: int, h: int) -> Image.Image:
+    """تعتيم خفيف على الحواف بيركّز العين على نص الكادر (VIGNETTE=false لإلغائه)."""
+    sw, sh = 32, 18
+    small = Image.new("L", (sw, sh))
+    px = small.load()
+    for y in range(sh):
+        for x in range(sw):
+            dx, dy = (x + 0.5) / sw * 2 - 1, (y + 0.5) / sh * 2 - 1
+            d2 = min(1.0, (dx * dx + dy * dy) / 2)
+            px[x, y] = int(255 * (1 - 0.32 * d2 * d2))
+    return small.resize((w, h), Image.Resampling.BICUBIC)
+
+
+def _subtitle_overlays(narration: str, w: int, h: int, assets_dir: str, max_words: int = 7):
+    """ترجمة سفلية للتعليق: مقاطع قصيرة بتتبدّل مع الكلام بالتناسب مع طول كل مقطع. يرجّع [(نهاية_المقطع 0..1, (overlay,pos))]."""
+    words = (narration or "").split()
+    if not words:
+        return []
+    chunks = [" ".join(words[i:i + max_words]) for i in range(0, len(words), max_words)]
+    if len(chunks) > 1 and len(chunks[-1].split()) < 3:  # آخر مقطع قصير جداً: ضمّه للي قبله
+        chunks[-2] += " " + chunks.pop()
+    total = sum(len(c) for c in chunks) or 1
+    out, acc = [], 0
+    for c in chunks:
+        acc += len(c)
+        ov = build_caption_overlay(c, w, h, assets_dir, y_frac=0.885, font_div=24,
+                                   fill=(255, 255, 255, 255), bg=(0, 0, 0, 165), max_lines=2, width_frac=0.9)
+        out.append((acc / total, ov))
+    return out
 
 
 @lru_cache(maxsize=64)
@@ -326,6 +373,8 @@ def render_scene(
 
     bg_name = scene.get("background", "bg_room")
     bg = _load_background(str(assets_p / "backgrounds" / f"{bg_name}.png"), w, h)
+    if _flag("VIGNETTE", "true"):
+        bg = Image.composite(bg.convert("RGB"), Image.new("RGB", bg.size, (0, 0, 0)), _vignette_mask(bg.width, bg.height))
     max_dx = bg.width - w
     max_dy = bg.height - h
     bg_y = max_dy // 2
@@ -339,6 +388,7 @@ def render_scene(
         y_frac=0.02 if countdown else 0.08,  # فوق الساعة مش عليها
     )
     target_h = int(h * 0.52)
+    subs = _subtitle_overlays(scene.get("narration", ""), w, h, assets_dir) if _flag("SUBTITLES", "false") else []
 
     Path(output_mp4).parent.mkdir(parents=True, exist_ok=True)
 
@@ -398,12 +448,19 @@ def render_scene(
                     walk_p if walking else progress, action,
                     move_progress=walk_p if walking else None,
                 )
+                if ch.get("talking") and action in ("idle", "idle_shake"):  # نطّة خفيفة مع الكلام
+                    cy -= int(abs(math.sin(i / fps * math.pi * 2.4)) * 5)
+                alpha_box = sprite.getchannel("A").getbbox()
+                if alpha_box:  # ظل تحت الرجلين
+                    sw = max(8, int((alpha_box[2] - alpha_box[0]) * 0.8) // 8 * 8)
+                    shh = max(8, int(sw * 0.16) // 2 * 2)
+                    sh_img = _shadow(sw, shh)
+                    canvas.paste(sh_img, (cx + (alpha_box[0] + alpha_box[2]) // 2 - sw // 2, cy + alpha_box[3] - shh // 2), sh_img)
                 canvas.paste(sprite, (cx, cy), sprite)
                 head_num = str(ch.get("head_number") or "").strip()
                 if head_num:  # رقم فوق راس الشخصية (بيتحرك مع الـ sprite)
                     badge = _number_badge(head_num, max(22, int(target_h * 0.12)), str(assets_dir))
-                    top = sprite.getchannel("A").getbbox()
-                    head_y = cy + (top[1] if top else 0)
+                    head_y = cy + (alpha_box[1] if alpha_box else 0)
                     bx = cx + sprite.width // 2 - badge.width // 2
                     by = max(4, head_y - badge.height - 6)
                     canvas.paste(badge, (bx, by), badge)
@@ -411,6 +468,11 @@ def render_scene(
             canvas = apply_camera(canvas, camera_mode, progress)
             if caption:
                 canvas.paste(caption[0], caption[1], caption[0])
+            if subs:
+                t = i / max(1, total_frames)
+                sub = next((o for end, o in subs if t <= end), subs[-1][1])
+                if sub:
+                    canvas.paste(sub[0], sub[1], sub[0])
 
             try:
                 proc.stdin.write(canvas.tobytes())
