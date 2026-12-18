@@ -4,7 +4,7 @@ import tempfile
 from functools import lru_cache
 from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, features
 
 # دعم النص العربي (اختياري لكن مهم جداً للكابشن): pip install arabic-reshaper python-bidi
 try:
@@ -182,7 +182,14 @@ def _get_font(assets_dir: str, size: int):
         return ImageFont.load_default()
 
 
+# لو Pillow معاه raqm فهو بيعمل التشكيل واتجاه RTL بنفسه؛ تشكيل إضافي (reshape + bidi)
+# بيعمل معالجة مزدوجة والنص يطلع مقلوب. نعمل التشكيل يدوي بس لو raqm مش موجود.
+_USE_RAQM = features.check("raqm")
+
+
 def _shape(text: str) -> str:
+    if _USE_RAQM:
+        return text
     if _HAS_ARABIC:
         return get_display(arabic_reshaper.reshape(text))
     return text
