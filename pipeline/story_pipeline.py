@@ -104,7 +104,7 @@ async def run_cartoon_episode_pipeline(
     if resume:  # امسح أي ملفات نص-مكتملة من التشغيل اللي اتقطع
         for sub in ["frames_tmp", "concat_tmp"]:
             shutil.rmtree(episode_dir / sub, ignore_errors=True)
-        for leftover in list(episode_dir.glob("voice_*.mp3")) + list(episode_dir.glob("*.part.mp4")):
+        for leftover in list(episode_dir.glob("voice_*.mp3")) + list(episode_dir.glob("*.part.mp4")) + list(episode_dir.glob("*.cmp.mp4")):
             leftover.unlink(missing_ok=True)
 
     def _atomic_write(path: Path, text: str) -> None:
@@ -406,6 +406,11 @@ async def run_cartoon_episode_pipeline(
                 work_dir=str(episode_dir / "concat_tmp"),
                 cleanup_scenes=True,
             )
+
+            # احفظ نقطة "الدمج خلص" فوراً (قبل الضغط/التقسيم): لو السيرفر وقع هنا الاستكمال يكمّل من الضغط والإرسال
+            # من غير ما يعيد رسم المشاهد (المشاهد بتتمسح بعد الدمج).
+            progress["final"] = {"path": final_video_path, "parts": [final_video_path]}
+            save_progress()
 
             await compress_if_big(final_video_path)
             # تليجرام (للبوتات) بيسمح بـ 50MB بس: لو الفيديو أكبر بيتقسّم لأجزاء متتابعة
