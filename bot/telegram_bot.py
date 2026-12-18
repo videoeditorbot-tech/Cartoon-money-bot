@@ -20,6 +20,7 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "/video <فكرة القصة> — توليد حلقة كرتون طويلة\n"
         "/pause — إيقاف مؤقت، /resume — استئناف\n"
         "/stop — إيقاف الفيديو الجاري\n"
+        "/sendlast — ابعت الفيديو المدموج الموجود على السيرفر (ويضغطه لو لازم)\n"
         "/continue — استكمال حلقة وقفت بسبب restart/وقوع السيرفر\n"
         "/status — حالة السيرفر\n"
         "/compress — ضغط أي فيديو أكبر من 20MB على السيرفر\n"
@@ -107,6 +108,67 @@ async def continue_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     await jobs.start(update, st["topic"], vault=vault, **kwargs)
 
 
+async def sendlast_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/sendlast — يدوّر على آخر فيديو مدموج على السيرفر (حتى لو الحلقة وقفت)، يضغطه/يقسّمه لو لازم ويبعته.
+    لو مفيش مدموج بس فيه مشاهد جاهزة، بيدمجها الأول."""
+    if not is_admin(update):
+        await update.message.reply_text("⛔ مش مسموحلك.")
+        return
+    if jobs.busy:
+        await update.message.reply_text("⏳ فيه فيديو شغال دلوقتي، استنى لما يخلص.")
+        return
+    import asyncio
+    from pathlib import Path
+    from engine.compress import compress_video, LIMIT_MB
+    from engine.voice_and_concat import concat_scene_videos, split_for_telegram
+
+    loop = asyncio.get_running_loop()
+    ep = Path("temp") / "current_episode"
+    msg = await update.message.reply_text("🔎 بدوّر على الفيديو على السيرفر...")
+
+    final = ep / "final_episode.mp4"
+    parts = sorted(ep.glob("final_episode_part*.mp4"))
+    scenes = sorted(ep.glob("scene_*.mp4"))
+    try:
+        if not final.exists() and not parts:
+            if not scenes:  # آخر محاولة: أي mp4 كبير في temp مش مشهد
+                others = [p for p in Path("temp").rglob("*.mp4") if not p.name.startswith("scene_") and ".part" not in p.name]
+                if not others:
+                    await msg.edit_text("❌ مفيش فيديو مدموج ولا مشاهد جاهزة على السيرفر.")
+                    return
+                final = max(others, key=lambda p: p.stat().st_mtime)
+            else:
+                await msg.edit_text(f"🧩 مفيش مدموج، لقيت {len(scenes)} مشهد جاهز — بدمجهم...")
+                await loop.run_in_executor(None, lambda: concat_scene_videos(
+                    [str(x) for x in scenes], str(final), work_dir=str(ep / "concat_tmp"), cleanup_scenes=False))
+
+        if final.exists():
+            size = final.stat().st_size
+            if size > LIMIT_MB * 1024 * 1024:
+                await msg.edit_text(f"🗜️ الفيديو {size / 1048576:.0f}MB — جاري ضغطه...")
+                await loop.run_in_executor(None, compress_video, str(final))
+            for old in ep.glob("final_episode_part*.mp4") if ep.exists() else []:
+                old.unlink(missing_ok=True)
+            to_send = await loop.run_in_executor(None, split_for_telegram, str(final))
+        else:
+            to_send = [str(x) for x in parts]
+
+        title = f"🎬 {st['topic'][:60]}" if (st := load_job_state()) else "🎬 الفيديو المدموج"
+        for n, path in enumerate(to_send, start=1):
+            cap = title + (f" — جزء {n}/{len(to_send)}" if len(to_send) > 1 else "")
+            await msg.edit_text(f"📤 جاري إرسال {n}/{len(to_send)} ({Path(path).stat().st_size / 1048576:.1f}MB)...")
+            with open(path, "rb") as f:
+                if len(to_send) == 1:
+                    await update.message.reply_video(f, caption=cap, supports_streaming=True,
+                                                     read_timeout=300, write_timeout=300, connect_timeout=30)
+                else:
+                    await update.message.reply_document(f, caption=cap,
+                                                        read_timeout=300, write_timeout=300, connect_timeout=30)
+        await msg.edit_text(f"✅ اتبعت {len(to_send)} ملف. الملفات لسه على السيرفر لحد ما تبدأ حلقة جديدة.")
+    except Exception as e:  # noqa: BLE001
+        await msg.edit_text(f"❌ فشل: {str(e)[:250]}")
+
+
 async def on_startup(app: Application) -> None:
     """بعد أي restart: لو فيه حلقة ناقصة ابعت للأدمن تنبيه بـ /continue."""
     st = load_job_state()
@@ -178,6 +240,7 @@ def main() -> None:
     app.add_handler(CommandHandler("video", video_cmd))
     app.add_handler(CommandHandler("compress", compress_cmd))
     app.add_handler(CommandHandler("continue", continue_cmd))
+    app.add_handler(CommandHandler("sendlast", sendlast_cmd))
     app.add_handler(MessageHandler(filters.Document.ALL, index_upload), group=2)  # group مختلف (2) عشان ما يبلعش رفع الأصول (group=1)
     register(app, jobs)  # /stop + زر الإيقاف + /assets + /delasset + رفع الأصول
 
