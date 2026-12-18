@@ -1,5 +1,7 @@
 import asyncio
 import json
+import os
+import shutil
 from pathlib import Path
 
 from telegram import Bot
@@ -14,7 +16,8 @@ class TelegramVaultManager:
     لتقليل استهلاك مساحة السيرفر المجاني.
     """
 
-    def __init__(self, bot_token: str, vault_chat_ids: list[int | str], index_path: str = "temp/vault_index.json"):
+    def __init__(self, bot_token: str, vault_chat_ids: list[int | str], index_path: str = "temp/vault_index.json",
+                 backup_chat_id: int | str | None = None, backup_every: int | None = None):
         self.bot = Bot(token=bot_token)
         self.vault_chat_ids = [int(cid) for cid in vault_chat_ids if str(cid).strip()]
         if not self.vault_chat_ids:
@@ -22,18 +25,114 @@ class TelegramVaultManager:
         self.index_path = Path(index_path)
         self.index_path.parent.mkdir(parents=True, exist_ok=True)
         self._rr_pointer = 0
+        # نسخة الفهرس الاحتياطية: جروب مخصص (اختياري) وإلا أول جروب تخزين
+        raw_backup = backup_chat_id if backup_chat_id is not None else os.getenv("VAULT_BACKUP_CHAT_ID", "")
+        self.backup_chat_id = int(raw_backup) if str(raw_backup).strip() else None
+        self.backup_every = backup_every or int(os.getenv("VAULT_BACKUP_EVERY", "10"))
+        self._since_backup = 0
+        self._meta_path = self.index_path.with_suffix(".meta.json")
         self.index = self._load_index()
 
+    @property
+    def _bak_path(self) -> Path:
+        return self.index_path.with_suffix(".json.bak")
+
     def _load_index(self) -> dict:
-        if self.index_path.exists():
-            try:
-                return json.loads(self.index_path.read_text(encoding="utf-8"))
-            except Exception:  # noqa: BLE001
-                return {}
+        """يقرأ الفهرس؛ لو الملف الأساسي تالف يرجع لآخر نسخة سليمة (.bak)."""
+        for candidate in (self.index_path, self._bak_path):
+            if candidate.exists():
+                try:
+                    data = json.loads(candidate.read_text(encoding="utf-8"))
+                    if isinstance(data, dict):
+                        return data
+                except Exception:  # noqa: BLE001
+                    continue
         return {}
 
     def _save_index(self) -> None:
-        self.index_path.write_text(json.dumps(self.index, ensure_ascii=False, indent=2), encoding="utf-8")
+        """كتابة atomic: ملف مؤقت ثم استبدال، مع الاحتفاظ بنسخة .bak من الإصدار السابق."""
+        tmp = self.index_path.with_suffix(".json.tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(self.index, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        if self.index_path.exists():
+            try:
+                shutil.copy2(self.index_path, self._bak_path)
+            except Exception:  # noqa: BLE001
+                pass
+        os.replace(tmp, self.index_path)
+
+    # ---------- نسخة احتياطية للفهرس على تليجرام ----------
+    def _load_meta(self) -> dict:
+        try:
+            return json.loads(self._meta_path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            return {}
+
+    async def backup_index(self) -> bool:
+        """يبعت vault_index.json لتليجرام؛ ولو فيه جروب مخصص بيثبّتها عشان الاسترجاع التلقائي."""
+        if not self.index or not self.index_path.exists():
+            return False
+        chat = self.backup_chat_id or self.vault_chat_ids[0]
+        try:
+            snap = self.index_path.with_name("vault_index.json")
+            if snap != self.index_path:
+                shutil.copy2(self.index_path, snap)
+            with open(snap, "rb") as f:
+                msg = await self.bot.send_document(
+                    chat_id=chat, document=f, filename="vault_index.json",
+                    caption=f"🗂 VAULT_INDEX ({len(self.index)} ملف)", disable_notification=True,
+                    read_timeout=120, write_timeout=120, connect_timeout=30)
+            meta = self._load_meta()
+            old = meta.get("message_id")
+            if self.backup_chat_id:
+                try:
+                    await self.bot.pin_chat_message(chat, msg.message_id, disable_notification=True)
+                except Exception:  # noqa: BLE001  البوت محتاج صلاحية تثبيت الرسائل
+                    pass
+            if old and meta.get("chat_id") == chat:  # امسح النسخة القديمة عشان ما تتراكمش
+                try:
+                    await self.bot.delete_message(chat, old)
+                except Exception:  # noqa: BLE001
+                    pass
+            self._meta_path.write_text(json.dumps({"chat_id": chat, "message_id": msg.message_id}), encoding="utf-8")
+            self._since_backup = 0
+            return True
+        except Exception:  # noqa: BLE001  فشل النسخ الاحتياطي ما يوقفش الإنتاج
+            return False
+
+    def merge_index_file(self, path: str) -> int:
+        """يدمج ملف فهرس (نسخة احتياطية) في الفهرس الحالي؛ الإدخالات المحلية الأحدث بتفضل. يرجع عدد المضاف."""
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("ملف الفهرس غير صالح")
+        added = 0
+        for k, v in data.items():
+            if k not in self.index and isinstance(v, dict) and v.get("file_id"):
+                self.index[k] = v
+                added += 1
+        if added:
+            self._save_index()
+        return added
+
+    async def restore_index_if_needed(self) -> int:
+        """لو الفهرس المحلي فاضي (السيرفر اتمسح) هات النسخة المثبّتة من الجروب المخصص."""
+        if self.index or not self.backup_chat_id:
+            return 0
+        try:
+            chat = await self.bot.get_chat(self.backup_chat_id)
+            doc = chat.pinned_message.document if chat.pinned_message else None
+            if not doc:
+                return 0
+            tmp = self.index_path.with_name("vault_index.restored.json")
+            tg_file = await self.bot.get_file(doc.file_id)
+            await tg_file.download_to_drive(custom_path=str(tmp), read_timeout=120)
+            n = self.merge_index_file(str(tmp))
+            tmp.unlink(missing_ok=True)
+            return n
+        except Exception:  # noqa: BLE001
+            return 0
 
     def _next_chat_id(self) -> int:
         """اختيار الجروب التالي بنظام Round-Robin لتوزيع التخزين على أكتر من جروب."""
@@ -88,6 +187,11 @@ class TelegramVaultManager:
         }
         self.index[key_name] = record
         self._save_index()
+
+        # نسخة احتياطية كل N رفعة، وفورًا بعد رفع الفيديو النهائي
+        self._since_backup += 1
+        if self._since_backup >= self.backup_every or key_name.startswith(("final_", "script_")):
+            await self.backup_index()
 
         if delete_local_after:
             path.unlink(missing_ok=True)
