@@ -3,7 +3,7 @@ import os
 from telegram import Update
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
-from bot.controls import JobManager, is_admin, register
+from bot.controls import JobManager, is_admin, load_job_state, register
 from storage.telegram_vault import TelegramVaultManager
 
 jobs = JobManager()
@@ -20,6 +20,7 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "/video <فكرة القصة> — توليد حلقة كرتون طويلة\n"
         "/pause — إيقاف مؤقت، /resume — استئناف\n"
         "/stop — إيقاف الفيديو الجاري\n"
+        "/continue — استكمال حلقة وقفت بسبب restart/وقوع السيرفر\n"
         "/status — حالة السيرفر\n"
         "/compress — ضغط أي فيديو أكبر من 20MB على السيرفر\n"
         "/assets — عرض/رفع/حذف الأصول (خلفيات، شخصيات، مؤثرات)"
@@ -50,26 +51,74 @@ async def video_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await update.message.reply_text("اكتب فكرة القصة بعد الأمر، مثال:\n/video شاب فتح طرد بالخطأ وغير حياته")
         return
 
-    bot_token = os.environ.get("VAULT_BOT_TOKEN") or os.environ.get("TELEGRAM_BOT_TOKEN", "")
-    vault_ids = parse_vault_chat_ids()
-    vault = TelegramVaultManager(bot_token=bot_token, vault_chat_ids=vault_ids) if (bot_token and vault_ids) else None
+    # فيه حلقة ناقصة من قبل restart؟ ما نمسحهاش بالغلط: أول /video بيحذّر، والتاني بيبدأ من الأول
+    if not jobs.busy and load_job_state() and not context.user_data.get("confirm_new"):
+        context.user_data["confirm_new"] = True
+        st = load_job_state()
+        await update.message.reply_text(
+            f"⚠️ فيه حلقة ناقصة: {st['topic'][:80]}\n"
+            "• /continue ← تكمّلها من آخر نقطة (من غير ما تعيد المشاهد اللي خلصت)\n"
+            "• أو ابعت /video تاني لو عايز تبدأ حلقة جديدة (الناقصة هتتمسح)."
+        )
+        return
+    context.user_data.pop("confirm_new", None)
 
-    if vault:
-        restored = await vault.restore_index_if_needed()  # لو السيرفر اتمسح: رجّع الفهرس من النسخة المثبّتة
-        if restored:
-            await update.message.reply_text(f"♻️ اتسترجع فهرس المخزن من النسخة الاحتياطية ({restored} ملف).")
-
+    vault = await _make_vault(update)
     # الإنتاج بيشتغل كـ background task، فالـ handler بيرجع فوراً وزر/أمر الإيقاف يفضلوا شغالين
-    await jobs.start(
-        update,
-        topic,
-        vault=vault,
+    await jobs.start(update, topic, vault=vault, **_job_kwargs())
+
+
+def _job_kwargs() -> dict:
+    return dict(
         total_parts=int(os.environ.get("TOTAL_PARTS", "4")),
         scenes_per_part=int(os.environ.get("SCENES_PER_PART", "22")),
         work_dir="temp",
         voice=os.environ.get("TTS_VOICE", "ar-EG-ShakirNeural"),
         archive_scenes_to_vault=os.environ.get("ARCHIVE_SCENES", "false").lower() == "true",
     )
+
+
+async def _make_vault(update: Update):
+    bot_token = os.environ.get("VAULT_BOT_TOKEN") or os.environ.get("TELEGRAM_BOT_TOKEN", "")
+    vault_ids = parse_vault_chat_ids()
+    vault = TelegramVaultManager(bot_token=bot_token, vault_chat_ids=vault_ids) if (bot_token and vault_ids) else None
+    if vault:
+        restored = await vault.restore_index_if_needed()  # لو السيرفر اتمسح: رجّع الفهرس من النسخة المثبّتة
+        if restored:
+            await update.message.reply_text(f"♻️ اتسترجع فهرس المخزن من النسخة الاحتياطية ({restored} ملف).")
+    return vault
+
+
+async def continue_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/continue — يكمّل حلقة وقفت (restart/drop) من آخر نقطة محفوظة: مشاهد جاهزة أو فيديو نهائي جاهز للضغط/الإرسال."""
+    if not is_admin(update):
+        await update.message.reply_text("⛔ مش مسموحلك.")
+        return
+    if jobs.busy:
+        await update.message.reply_text("⏳ فيه فيديو شغال دلوقتي.")
+        return
+    st = load_job_state()
+    if not st:
+        await update.message.reply_text("مفيش حلقة ناقصة أكمّلها.")
+        return
+    kwargs = {**_job_kwargs(), **st.get("kwargs", {})}  # نفس إعدادات الحلقة الأصلية (عدد الأجزاء/المشاهد)
+    kwargs["resume"] = True
+    vault = await _make_vault(update)
+    await jobs.start(update, st["topic"], vault=vault, **kwargs)
+
+
+async def on_startup(app: Application) -> None:
+    """بعد أي restart: لو فيه حلقة ناقصة ابعت للأدمن تنبيه بـ /continue."""
+    st = load_job_state()
+    if not st:
+        return
+    try:
+        await app.bot.send_message(
+            st["chat_id"],
+            f"♻️ السيرفر اتعمله restart وفيه حلقة ناقصة: {st['topic'][:80]}\nابعت /continue عشان أكمّلها من آخر نقطة.",
+        )
+    except Exception:  # noqa: BLE001
+        pass
 
 
 async def index_upload(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -123,11 +172,12 @@ def main() -> None:
     if not token:
         raise ValueError("TELEGRAM_BOT_TOKEN غير مضبوط.")
 
-    app = Application.builder().token(token).build()
+    app = Application.builder().token(token).post_init(on_startup).build()
     app.add_handler(CommandHandler("start", start_cmd))
     app.add_handler(CommandHandler("status", status_cmd))
     app.add_handler(CommandHandler("video", video_cmd))
     app.add_handler(CommandHandler("compress", compress_cmd))
+    app.add_handler(CommandHandler("continue", continue_cmd))
     app.add_handler(MessageHandler(filters.Document.ALL, index_upload), group=2)  # group مختلف (2) عشان ما يبلعش رفع الأصول (group=1)
     register(app, jobs)  # /stop + زر الإيقاف + /assets + /delasset + رفع الأصول
 
