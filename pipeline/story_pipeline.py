@@ -14,7 +14,7 @@ from typing import Callable, Awaitable
 from engine.assets_manager import ensure_scene_assets
 from engine.script_gen import (discover_models, finalize_scenes, generate_outline, generate_story_part, model_chain,
                                classify_gemini_error)
-from engine.voice_and_concat import generate_narration, concat_scene_videos, split_for_telegram
+from engine.voice_and_concat import edge_is_dead, generate_narration, concat_scene_videos, split_for_telegram
 from engine.renderer import render_scene
 from engine.compress import compress_video, LIMIT_MB
 from storage.telegram_vault import TelegramVaultManager
@@ -335,6 +335,7 @@ async def run_cartoon_episode_pipeline(
             # ---------- 2. المشاهد: صوت ∥ رسم ∥ رفع بشكل متداخل ----------
             total_scenes = len(all_scenes)
             tts_sem = asyncio.Semaphore(tts_concurrency)
+            tts_warned: list[bool] = []
             render_sem = asyncio.Semaphore(workers)
             upload_sem = asyncio.Semaphore(upload_concurrency)
             done = 0
@@ -367,6 +368,9 @@ async def run_cartoon_episode_pipeline(
                 async with tts_sem:
                     if text:
                         await run_blocking(generate_narration, text=text, output_mp3=str(audio_file), voice=voice)
+                        if edge_is_dead() and not tts_warned:
+                            tts_warned.append(True)
+                            await notify("⚠️ خدمة صوت مايكروسوفت (edge-tts) واقفة على السيرفر دلوقتي، كمّلت بصوت Google للمشاهد الجاية.")
                     else:
                         await run_blocking(_make_silence, path=str(audio_file),
                                            seconds=float(scene.get("duration_hint", 4)))
