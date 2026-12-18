@@ -165,21 +165,35 @@ def _estimate_seconds(scene: dict) -> float:
     return min(max(est, 3.0), 14.0)
 
 
-def normalize_countdowns(scenes: list[dict], start_seconds: int | None = None) -> None:
+def _countdown_up() -> bool:
+    """اتجاه العدّاد: COUNTDOWN_MODE=up (الافتراضي، بيزيد) أو down (بينزل). مصدر واحد للصوت والشاشة."""
+    return os.environ.get("COUNTDOWN_MODE", "up").strip().lower() != "down"
+
+
+def normalize_countdowns(scenes: list[dict], start_seconds: int | None = None, up: bool | None = None) -> None:
     """
     كل مشهد خلفيته bg_countdown بياخد scene["countdown"] = {"from": s, "to": s}.
-    العدّاد بينزل باستمرار عبر الحلقة كلها (مش ثابت 05:00)، وبيحترم أي وقت صريح مذكور في الكابشن.
+    الوقت بيتحسب من زمن الفيديو الحقيقي: كل المشاهد (حتى اللي مش عدّاد) بتحرّك العدّاد،
+    فالرقم بيتغيّر عبر الحلقة كلها بدل ما يفضل ثابت جنب 5 دقايق.
+    الاتجاه من COUNTDOWN_MODE (up/down) ونفس الاتجاه بيتقال للـ AI في الـ prompt عشان الصوت يطابق الشاشة.
+    بيحترم أي وقت صريح مذكور في الكابشن (بيعيد ضبط الساعة عنده).
     """
-    cur = int(start_seconds if start_seconds is not None else os.environ.get("COUNTDOWN_START", "300"))
+    up = _countdown_up() if up is None else up
+    default_start = 0 if up else 300
+    env_start = os.environ.get("COUNTDOWN_START")
+    cur = float(start_seconds if start_seconds is not None else (env_start if env_start not in (None, "") else default_start))
+    sign = 1 if up else -1
     for sc in scenes:
+        dur = _estimate_seconds(sc)
         if sc.get("background") != "bg_countdown":
             sc.pop("countdown", None)
+            cur = max(0.0, cur + sign * dur)   # الوقت بيعدّي حتى والمشهد مش عدّاد
             continue
         said = parse_time_phrase(sc.get("on_screen_text", ""))
         if said is not None:
-            cur = said
-        nxt = max(0, int(round(cur - _estimate_seconds(sc))))
-        sc["countdown"] = {"from": cur, "to": nxt}
+            cur = float(said)
+        nxt = max(0.0, cur + sign * dur)
+        sc["countdown"] = {"from": int(round(cur)), "to": int(round(nxt))}
         cur = nxt
         # الشخصية بتتحط على اليمين عشان ما تغطيش أرقام العدّاد اللي في نص الشاشة
         chars = sc.get("characters") or []
@@ -275,6 +289,13 @@ def generate_story_part(
         else "اللهجة: الـ narration والـ on_screen_text بنفس المستوى، فصحى مبسطة (بدون كلمات عامية)."
     )
 
+    if _countdown_up():
+        time_rule = ("لا تكتب وقتاً محدداً في `on_screen_text` إلا في مشهد عدّاد. العدّاد على الشاشة **بيزيد** مع الوقت (يبدأ من 00:00 ويطلع)، "
+                     "فأي كلام في narration عن العدّاد أو الرقم لازم يقول إنه بيزيد/بيطلع، ولا تقل إنه بينزل أو بيقل أو باقي كذا.")
+    else:
+        time_rule = ("لا تكتب وقتاً محدداً في `on_screen_text` إلا في مشهد عدّاد، والأوقات لازم تنزل بالترتيب (5 دقائق ثم أقل). "
+                     "العدّاد على الشاشة **بينزل** مع الوقت، فأي كلام في narration عن العدّاد لازم يقول إنه بينزل/بيقل، ولا تقل إنه بيزيد.")
+
     system_instruction = f"""
 أنت كاتب سيناريو لفيديوهات كرتون طويلة على يوتيوب بأسلوب القصص الحياتية والمفارقات والمفاجآت (Storytime & Twists).
 مهمتك إخراج سيناريو مقسّم لمشاهد قصيرة (كل مشهد تقريباً 5 إلى 10 ثواني من الكلام، أي 12 إلى 28 كلمة).
@@ -297,7 +318,7 @@ def generate_story_part(
 11. `on_screen_text` لازم يوصف شيئاً يظهر فعلاً على الشاشة بالأصول المتاحة فقط (الشخصيات والخلفيات المذكورة في الطلب).
     لا تذكر أقنعة أو أشخاصاً أو وحوشاً أو أشياء ما عندنا لها أصل بصري. لو الحدث صوت (خطوات، ضحكة) اختر `sfx` مناسب له.
 12. الخلفية لازم تطابق نص الشاشة: الصندوق ← bg_box_closeup أو bg_attic، والعد التنازلي/الوقت ← bg_countdown (لو متاحة).
-    لا تكتب وقتاً محدداً في `on_screen_text` إلا في مشهد عدّاد، والأوقات لازم تنزل بالترتيب (5 دقائق ثم أقل).
+    {time_rule}
 13. {dialect_rule}
 14. نوّع بين المشاهد: غيّر الخلفية كل 3 مشاهد على الأكثر، ولا تكرر نفس الجملة أو نفس رد الفعل أكتر من مشهدين ورا بعض،
     وبدّل `camera` و`position` و`emotion` مع تصاعد الأحداث.
