@@ -22,6 +22,8 @@ try:
 except Exception:  # noqa: BLE001
     _HAS_ARABIC = False
 
+from engine import seating
+
 BG_MARGIN = 1.25  # الخلفية أكبر من الإطار بـ 25% لحركة الـ Parallax
 
 
@@ -65,6 +67,13 @@ def _load_sprite(path_str: str, target_h: int) -> Image.Image:
 
 
 @lru_cache(maxsize=64)
+def _sit_sprite(path_str: str, target_h: int) -> Image.Image:
+    base = seating.make_sit_sprite(path_str)
+    aspect = base.width / max(1, base.height)
+    return base.resize((max(1, int(target_h * aspect)), target_h), Image.Resampling.BILINEAR)
+
+
+@lru_cache(maxsize=64)
 def _placeholder_sprite(char_name: str, emotion: str, action: str, target_h: int) -> Image.Image:
     box = Image.new("RGBA", (220, 340), (70, 130, 220, 255))
     draw = ImageDraw.Draw(box)
@@ -83,6 +92,11 @@ def resolve_character_sprite(
     الصور بتتحمّل وتتحجّم مرة واحدة (cache) بدل كل فريم.
     """
     folder = assets_dir / "characters" / char_name
+
+    if action == "sit" and seating.is_humanoid(char_name):
+        for nm in (f"{emotion}.png", "neutral.png"):
+            if (folder / nm).exists():
+                return _sit_sprite(str(folder / nm), target_h)
 
     if action in ("walk", "run"):
         # الأفضلية لصور الجري/المشي الجاهزة؛ لو ناقصة وفيه neutral.png بتتولّد تلقائياً (مرة واحدة) من engine/walk_frames
@@ -442,6 +456,7 @@ def render_scene(
         scene.get("on_screen_text", ""), w, h, assets_dir,
         y_frac=0.02 if countdown else 0.08,  # فوق الساعة مش عليها
     )
+    wants_desk = seating.wants_desk(bg_name)
     tint = _ambient_tint(bg)
     tint_cache: dict[tuple, tuple] = {}
 
@@ -512,6 +527,7 @@ def render_scene(
                 if ch.get("talking") and emotion == "neutral":
                     emotion = "talk" if (i // max(1, fps // 5)) % 2 == 0 else "neutral"
 
+                sitting = action == "sit" and seating.is_humanoid(ch.get("name", "hero"))
                 sprite = resolve_character_sprite(
                     assets_p, ch.get("name", "hero"), emotion, sprite_action, i, fps, target_h
                 )
@@ -519,18 +535,26 @@ def render_scene(
                 cx, cy = compute_position(
                     ch.get("position", "center"), w, h,
                     sprite.width, sprite.height,
-                    mp if walking else progress, action,
+                    mp if walking else progress, "idle_still" if sitting else action,
                     move_progress=mp if walking else None, x_frac=slot_x.get(ch_idx),
                 )
                 if ch.get("talking") and action in ("idle", "idle_shake"):  # نطّة خفيفة مع الكلام
                     cy -= int(abs(math.sin(i / fps * math.pi * 2.4)) * 5)
                 alpha_box = sprite.getchannel("A").getbbox()
+                if sitting and alpha_box and not wants_desk:  # كرسي ورا الشخصية القاعدة
+                    chair = seating.chair_prop(max(40, int(sprite.width * 0.52)), seating.chair_color(bg_name))
+                    canvas.paste(chair, (cx + sprite.width // 2 - chair.width // 2, cy + alpha_box[3] + 2 - chair.height), chair)
                 if alpha_box:  # ظل تحت الرجلين
                     sw = max(8, int((alpha_box[2] - alpha_box[0]) * 0.8) // 8 * 8)
                     shh = max(8, int(sw * 0.16) // 2 * 2)
                     sh_img = _shadow(sw, shh)
                     canvas.paste(sh_img, (cx + (alpha_box[0] + alpha_box[2]) // 2 - sw // 2, cy + alpha_box[3] - shh // 2), sh_img)
                 canvas.paste(sprite, (cx, cy), sprite)
+                if sitting and alpha_box and wants_desk:  # مكتب قدام الشخصية القاعدة
+                    dh = int(sprite.height * 0.235)
+                    dw = int(sprite.width * 1.05)
+                    desk = seating.desk_prop(dw, dh)
+                    canvas.paste(desk, (cx + sprite.width // 2 - dw // 2, cy + alpha_box[3] - dh + 3), desk)
                 head_num = str(ch.get("head_number") or "").strip()
                 if head_num and not _is_zero_number(head_num):  # رقم فوق راس الشخصية (الصفر مخفي)
                     badge = _number_badge(head_num, max(22, int(target_h * 0.12)), str(assets_dir))
