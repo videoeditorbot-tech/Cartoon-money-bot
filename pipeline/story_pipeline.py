@@ -12,11 +12,10 @@ from pathlib import Path
 from typing import Callable, Awaitable
 
 from engine.assets_manager import ensure_scene_assets
-from engine.script_gen import (clean_thumb_text, discover_models, finalize_scenes, shorten_title, generate_outline, generate_story_part, model_chain,
+from engine.script_gen import (discover_models, pick_thumbnail_scene, short_title, finalize_scenes, generate_outline, generate_story_part, model_chain,
                                classify_gemini_error)
 from engine.voice_and_concat import edge_is_dead, generate_narration, concat_scene_videos, split_for_telegram
-from engine.renderer import render_scene
-from engine.thumbnail import make_thumbnail, thumbnail_enabled
+from engine.renderer import render_scene, render_thumbnail
 from engine.compress import compress_video, LIMIT_MB
 from storage.telegram_vault import TelegramVaultManager
 
@@ -212,7 +211,7 @@ async def run_cartoon_episode_pipeline(
     all_scenes: list[dict] = []
     outline: dict | None = None
     previous_tail: list[str] = []
-    story_title = shorten_title(f"قصة: {topic}")
+    story_title = f"قصة: {topic[:50]}"
     previous_summary = ""
     part_summaries: list[str] = []
     global_scene_counter = 0
@@ -237,7 +236,7 @@ async def run_cartoon_episode_pipeline(
                 outline = None
                 await notify(f"⚠️ تعذّرت كتابة الخطة ({str(e)[:100]}) — هكمّل بدونها.")
         if outline and outline.get("title"):
-            story_title = shorten_title(outline["title"])
+            story_title = outline["title"]
 
         # ---------- 1. السيناريو (متسلسل لأن كل جزء يعتمد على ملخص اللي قبله) ----------
         for part_num in range(1, total_parts + 1):
@@ -272,8 +271,8 @@ async def run_cartoon_episode_pipeline(
             if not part_file.exists():
                 _atomic_write(part_file, json.dumps(part_data, ensure_ascii=False))
 
-            if part_num == 1 and part_data.get("title") and not (outline and outline.get("title")):
-                story_title = shorten_title(part_data["title"])
+            if part_num == 1 and part_data.get("title"):
+                story_title = part_data["title"]
 
             part_scenes = part_data.get("scenes", [])
             for sc in part_scenes:
@@ -368,8 +367,7 @@ async def run_cartoon_episode_pipeline(
                 text = (scene.get("narration") or "").strip()
                 async with tts_sem:
                     if text:
-                        tts_kwargs = {"rate": scene["tts_rate"]} if scene.get("tts_rate") else {}  # أول 45 ثانية أسرع
-                        await run_blocking(generate_narration, text=text, output_mp3=str(audio_file), voice=voice, **tts_kwargs)
+                        await run_blocking(generate_narration, text=text, output_mp3=str(audio_file), voice=voice)
                         if edge_is_dead() and not tts_warned:
                             tts_warned.append(True)
                             await notify("⚠️ خدمة صوت مايكروسوفت (edge-tts) واقفة على السيرفر دلوقتي، كمّلت بصوت Google للمشاهد الجاية.")
@@ -477,18 +475,6 @@ async def run_cartoon_episode_pipeline(
             progress["final"] = {"path": final_video_path, "parts": list(final_parts)}
             save_progress()
 
-        # ---------- الصورة المصغرة (اختيارية، فشلها ما يوقفش الفيديو) ----------
-        thumb_path, thumb_text = None, ""
-        if thumbnail_enabled():
-            try:
-                thumb_text = clean_thumb_text((outline or {}).get("thumbnail_text", ""), story_title)
-                thumb_path = await run_blocking(
-                    make_thumbnail, scenes=all_scenes, title=story_title, assets_dir=assets_dir,
-                    out_path=str(episode_dir / "thumbnail.jpg"), text=thumb_text)
-            except Exception as e:  # noqa: BLE001
-                thumb_path = None
-                await notify(f"⚠️ تعذّر توليد الصورة المصغرة: {str(e)[:120]}")
-
         vault_records: list[dict] = []
         if vault:
             await notify("☁️ جاري رفع الفيديو النهائي إلى مخزن تليجرام...")
@@ -504,13 +490,28 @@ async def run_cartoon_episode_pipeline(
                 except Exception as e:  # noqa: BLE001
                     await notify(f"⚠️ تعذّر رفع الجزء {n} للمخزن: {str(e)[:120]}")
 
+        # صورة مصغّرة + عناوين مقترحة (نصايح يوتيوب: عنوان قصير، صورة بكلمة كبيرة واضحة)
+        thumb_path = ""
+        titles = list((outline or {}).get("titles") or [short_title(story_title)])
+        try:
+            if os.getenv("THUMBNAIL", "true").strip().lower() not in ("0", "false", "off", "no"):
+                scene_pick = pick_thumbnail_scene(all_scenes)
+                if scene_pick:
+                    ttext = (outline or {}).get("thumbnail_text") or " ".join(short_title(story_title).split()[:3])
+                    thumb_path = await run_blocking(
+                        render_thumbnail, scene=scene_pick, text=ttext,
+                        out_jpg=str(episode_dir / "thumbnail.jpg"), assets_dir=assets_dir)
+        except Exception as e:  # noqa: BLE001  الصورة المصغّرة إضافية، ما توقفش الحلقة
+            thumb_path = ""
+            await notify(f"⚠️ تعذّر عمل الصورة المصغّرة: {str(e)[:100]}")
+
         return {
             "title": story_title,
+            "thumbnail_path": thumb_path,
+            "titles": titles,
             "total_scenes": total_scenes,
             "final_video_path": final_video_path,
             "final_parts": final_parts,
-            "thumbnail_path": thumb_path,
-            "thumbnail_text": thumb_text,
             "vault_record": vault_records[0] if vault_records else None,
             "vault_records": vault_records,
             "elapsed_sec": int(time.monotonic() - started),
