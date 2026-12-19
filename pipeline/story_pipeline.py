@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Callable, Awaitable
 
 from engine.assets_manager import ensure_scene_assets
-from engine.script_gen import (discover_models, pick_thumbnail_scene, short_title, finalize_scenes, generate_outline, generate_story_part, model_chain,
+from engine.script_gen import (discover_models, head_numbers_enabled, pick_thumbnail_scene, short_title, finalize_scenes, generate_outline, generate_story_part, model_chain,
                                classify_gemini_error)
 from engine.voice_and_concat import edge_is_dead, generate_narration, concat_scene_videos, split_for_telegram
 from engine.renderer import render_scene, render_thumbnail
@@ -291,7 +291,7 @@ async def run_cartoon_episode_pipeline(
             previous_tail = narr[-3:]
 
         # تنضيف نهائي: شيل "يتبع"، طابق الخلفية/المؤثر مع الكابشن، كسّر التكرار، وظبّط العدّاد التنازلي
-        finalize_scenes(all_scenes, assets_dir, outline=outline)
+        finalize_scenes(all_scenes, assets_dir, outline=outline, numbers=head_numbers_enabled(topic))
 
         script_json_path = episode_dir / "script.json"
         script_json_path.write_text(
