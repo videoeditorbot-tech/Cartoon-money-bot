@@ -7,6 +7,12 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
+try:
+    from engine.walk_frames import ensure_motion_frames
+except Exception:  # noqa: BLE001
+    def ensure_motion_frames(folder: str) -> tuple:  # type: ignore
+        return ()
+
 # دعم النص العربي (اختياري لكن مهم جداً للكابشن): pip install arabic-reshaper python-bidi
 try:
     import arabic_reshaper
@@ -78,11 +84,17 @@ def resolve_character_sprite(
     """
     folder = assets_dir / "characters" / char_name
 
-    if action == "walk":
-        step = (frame_idx // max(1, fps // 4)) % 2 + 1
-        p = folder / f"walk_{step}.png"
-        if p.exists():
-            return _load_sprite(str(p), target_h)
+    if action in ("walk", "run"):
+        # الأفضلية لصور الجري/المشي الجاهزة؛ لو ناقصة وفيه neutral.png بتتولّد تلقائياً (مرة واحدة) من engine/walk_frames
+        if not (folder / "walk_1.png").exists() or not (folder / "run_1.png").exists():
+            if (folder / "neutral.png").exists():
+                ensure_motion_frames(str(folder))
+        prefixes = ("run", "walk") if action == "run" else ("walk",)
+        step = (frame_idx // max(1, fps // (8 if action == "run" else 4))) % 2 + 1
+        for prefix in prefixes:
+            p = folder / f"{prefix}_{step}.png"
+            if p.exists():
+                return _load_sprite(str(p), target_h)
 
     p = folder / f"{emotion}.png"
     if p.exists():
@@ -102,7 +114,7 @@ def compute_position(pos_name: str, canvas_w: int, canvas_h: int, sprite_w: int,
     """move_progress: تقدّم المشي (0..1) مستقل عن مدة المشهد؛ لو None يُحسب من progress زي الأول."""
     y_base = int(canvas_h * 0.88) - sprite_h
 
-    if pos_name == "left_to_center" or action == "walk":
+    if pos_name == "left_to_center" or action in ("walk", "run"):
         start_x = -sprite_w // 2
         end_x = int(canvas_w * 0.42) - sprite_w // 2
         mp = min(1.0, progress * 1.15) if move_progress is None else min(1.0, move_progress)
@@ -115,7 +127,9 @@ def compute_position(pos_name: str, canvas_w: int, canvas_h: int, sprite_w: int,
         x = int(canvas_w * 0.5) - sprite_w // 2
 
     y = y_base
-    if action == "walk":
+    if action == "run":
+        y += int(abs(math.sin(progress * math.pi * 14)) * -16)
+    elif action == "walk":
         y += int(abs(math.sin(progress * math.pi * 8)) * -10)
     elif action == "idle":
         y += int(math.sin(progress * math.pi * 2) * 3)
@@ -265,6 +279,7 @@ def build_caption_overlay(text: str, canvas_w: int, canvas_h: int, assets_dir: s
 
 
 # ---------------------------------------------------------------- countdown
+RUN_SECONDS = 1.3  # الجري أسرع من المشي
 WALK_SECONDS = 2.5  # الدخول بالمشي بياخد ثواني ثابتة مش طول المشهد كله
 
 
@@ -324,9 +339,6 @@ def _number_badge(text: str, font_px: int, assets_dir: str) -> Image.Image:
     d = ImageDraw.Draw(img)
     d.rounded_rectangle((0, 0, w - 1, h - 1), radius=h // 3, fill=(15, 15, 20, 220), outline=(255, 215, 0, 255), width=3)
     d.text((pad - l, pad - t), text, font=font, fill=(255, 215, 0, 255), stroke_width=2, stroke_fill=(0, 0, 0, 255))
-    return img
-
-
 def _fmt_mmss(seconds: int) -> str:
     seconds = max(0, int(seconds))
     return f"{seconds // 60:02d}:{seconds % 60:02d}"
@@ -381,7 +393,8 @@ def render_scene(
 
     camera_mode = scene.get("camera", "static")
     characters = scene.get("characters", [])
-    has_walk = any(c.get("action") == "walk" for c in characters)
+    has_walk = any(c.get("action") in ("walk", "run") for c in characters)
+    has_run = any(c.get("action") == "run" for c in characters)
     countdown = scene.get("countdown")  # {"from": ثواني, "to": ثواني} بيتحسب في script_gen.normalize_countdowns
     caption = build_caption_overlay(
         scene.get("on_screen_text", ""), w, h, assets_dir,
@@ -420,9 +433,10 @@ def render_scene(
                 raise RenderCancelled("تم إيقاف الرسم")
             progress = i / max(1, total_frames - 1)
             walk_p = min(1.0, (i / fps) / WALK_SECONDS)
+            run_p = min(1.0, (i / fps) / RUN_SECONDS)
 
             # الخلفية: قص مباشر (Parallax عند المشي)
-            bg_x = int(walk_p * max_dx * 0.6) if has_walk else max_dx // 2
+            bg_x = int((run_p if has_run else walk_p) * max_dx * 0.6) if has_walk else max_dx // 2
             canvas = bg.crop((bg_x, bg_y, bg_x + w, bg_y + h))
 
             if countdown:  # عدّاد حقيقي بينزل مع الوقت (الخلفية نفسها من غير رقم)
@@ -433,9 +447,10 @@ def render_scene(
             for ch in characters:
                 emotion = ch.get("emotion", "neutral")
                 action = ch.get("action", "idle")
-                walking = action == "walk" or ch.get("position") == "left_to_center"
+                walking = action in ("walk", "run") or ch.get("position") == "left_to_center"
+                mp = run_p if action == "run" else walk_p
                 # وصل لمكانه: الـ sprite يرجع للتعبير العادي (المكان نفسه يفضل ثابت عند نقطة الوصول)
-                sprite_action = "idle" if (action == "walk" and walk_p >= 1.0) else action
+                sprite_action = "idle" if (action in ("walk", "run") and mp >= 1.0) else action
                 if ch.get("talking") and emotion == "neutral":
                     emotion = "talk" if (i // max(1, fps // 5)) % 2 == 0 else "neutral"
 
@@ -445,8 +460,8 @@ def render_scene(
                 cx, cy = compute_position(
                     ch.get("position", "center"), w, h,
                     sprite.width, sprite.height,
-                    walk_p if walking else progress, action,
-                    move_progress=walk_p if walking else None,
+                    mp if walking else progress, action,
+                    move_progress=mp if walking else None,
                 )
                 if ch.get("talking") and action in ("idle", "idle_shake"):  # نطّة خفيفة مع الكلام
                     cy -= int(abs(math.sin(i / fps * math.pi * 2.4)) * 5)
@@ -497,3 +512,47 @@ def render_scene(
             proc.kill()
             proc.wait()
         err_file.close()
+
+
+def render_thumbnail(scene: dict, text: str, out_jpg: str, assets_dir: str = "assets",
+                     resolution: tuple[int, int] = (1280, 720)) -> str:
+    """
+    صورة مصغّرة 1280x720: لقطة من أنسب مشهد + كلمة أو كلمتين بخط كبير واضح (نصيحة يوتيوب).
+    بنرسم مشهد قصير (ثانية صامتة) ونطلّع منه فريم، ثم نكتب النص.
+    """
+    import shutil
+    tmp = Path(tempfile.mkdtemp(prefix="thumb_"))
+    try:
+        silent = tmp / "s.mp3"
+        subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono",
+                        "-t", "1", "-q:a", "9", str(silent)], check=True)
+        sc = {**scene, "camera": "static", "duration_hint": 1, "on_screen_text": "", "narration": "", "sfx": ""}
+        clip = tmp / "c.mp4"
+        render_scene(sc, str(silent), str(clip), assets_dir=assets_dir, resolution=resolution, fps=8)
+        frame = tmp / "f.png"
+        subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-ss", "0.5", "-i", str(clip), "-frames:v", "1", str(frame)],
+                       check=True)
+        img = Image.open(frame).convert("RGB")
+        w, h = img.size
+        text = (text or "").strip()
+        if text:
+            shaped = _shape(text)
+            size = int(h * 0.19)
+            while size > 40:
+                font = _get_font(assets_dir, size)
+                probe = ImageDraw.Draw(img)
+                l, t, r, b = probe.textbbox((0, 0), shaped, font=font, stroke_width=max(6, size // 12))
+                if r - l <= int(w * 0.9):
+                    break
+                size -= 6
+            layer = Image.new("RGBA", img.size, (0, 0, 0, 0))
+            d = ImageDraw.Draw(layer)
+            x, y = (w - (r - l)) // 2 - l, int(h * 0.05) - t
+            sw = max(6, size // 12)
+            d.text((x + 5, y + 6), shaped, font=font, fill=(0, 0, 0, 170), stroke_width=sw, stroke_fill=(0, 0, 0, 170))
+            d.text((x, y), shaped, font=font, fill=(255, 224, 0, 255), stroke_width=sw, stroke_fill=(0, 0, 0, 255))
+            img = Image.alpha_composite(img.convert("RGBA"), layer).convert("RGB")
+        img.save(out_jpg, quality=90)
+        return out_jpg
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
