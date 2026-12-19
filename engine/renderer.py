@@ -110,15 +110,17 @@ def resolve_character_sprite(
 # ---------------------------------------------------------------- motion
 def compute_position(pos_name: str, canvas_w: int, canvas_h: int, sprite_w: int,
                      sprite_h: int, progress: float, action: str,
-                     move_progress: float | None = None) -> tuple[int, int]:
+                     move_progress: float | None = None, x_frac: float | None = None) -> tuple[int, int]:
     """move_progress: تقدّم المشي (0..1) مستقل عن مدة المشهد؛ لو None يُحسب من progress زي الأول."""
     y_base = int(canvas_h * 0.88) - sprite_h
 
     if pos_name == "left_to_center" or action in ("walk", "run"):
         start_x = -sprite_w // 2
-        end_x = int(canvas_w * 0.42) - sprite_w // 2
+        end_x = int(canvas_w * (x_frac if x_frac is not None else 0.42)) - sprite_w // 2
         mp = min(1.0, progress * 1.15) if move_progress is None else min(1.0, move_progress)
         x = int(start_x + (end_x - start_x) * mp)
+    elif x_frac is not None:  # مكان محسوب من توزيع المشهد (بدون تداخل)
+        x = int(canvas_w * x_frac) - sprite_w // 2
     elif pos_name == "left":
         x = int(canvas_w * 0.22) - sprite_w // 2
     elif pos_name == "right":
@@ -339,6 +341,30 @@ def _number_badge(text: str, font_px: int, assets_dir: str) -> Image.Image:
     d = ImageDraw.Draw(img)
     d.rounded_rectangle((0, 0, w - 1, h - 1), radius=h // 3, fill=(15, 15, 20, 220), outline=(255, 215, 0, 255), width=3)
     d.text((pad - l, pad - t), text, font=font, fill=(255, 215, 0, 255), stroke_width=2, stroke_fill=(0, 0, 0, 255))
+    return img
+
+
+_POS_ORDER = {"left_to_center": 0, "left": 0, "center": 1, "right": 2}
+_SLOTS = {2: [0.27, 0.73], 3: [0.17, 0.5, 0.83]}
+
+
+def layout_slots(characters: list[dict]) -> dict[int, float]:
+    """
+    توزيع الشخصيات على أماكن ثابتة من غير تداخل (حتى لو Gemini كتب نفس الـ position لاتنين أو حد بيمشي لنفس مكان حد واقف).
+    بيحافظ على الترتيب (شمال ← نص ← يمين). شخصية واحدة: بيسيب مكانها زي ما هو.
+    """
+    n = len(characters)
+    if n < 2:
+        return {}
+    order = sorted(range(n), key=lambda i: (_POS_ORDER.get(characters[i].get("position", "center"), 1), i))
+    slots = _SLOTS[min(n, 3)]
+    return {idx: slots[k] for k, idx in enumerate(order[:3])}
+
+
+def _is_zero_number(text: str) -> bool:
+    return text.isdigit() and int(text) == 0  # الصفر ما بيظهرش فوق الراس
+
+
 def _fmt_mmss(seconds: int) -> str:
     seconds = max(0, int(seconds))
     return f"{seconds // 60:02d}:{seconds % 60:02d}"
@@ -392,7 +418,8 @@ def render_scene(
     bg_y = max_dy // 2
 
     camera_mode = scene.get("camera", "static")
-    characters = scene.get("characters", [])
+    characters = list(scene.get("characters", []))[:3]
+    slot_x = layout_slots(characters)
     has_walk = any(c.get("action") in ("walk", "run") for c in characters)
     has_run = any(c.get("action") == "run" for c in characters)
     countdown = scene.get("countdown")  # {"from": ثواني, "to": ثواني} بيتحسب في script_gen.normalize_countdowns
@@ -400,7 +427,7 @@ def render_scene(
         scene.get("on_screen_text", ""), w, h, assets_dir,
         y_frac=0.02 if countdown else 0.08,  # فوق الساعة مش عليها
     )
-    target_h = int(h * 0.52)
+    target_h = int(h * (0.52 if len(characters) <= 2 else 0.46))  # 3 شخصيات: أصغر شوية عشان ما يتزاحموش
     subs = _subtitle_overlays(scene.get("narration", ""), w, h, assets_dir) if _flag("SUBTITLES", "false") else []
 
     Path(output_mp4).parent.mkdir(parents=True, exist_ok=True)
@@ -444,7 +471,7 @@ def render_scene(
                 ov, pos = _countdown_overlay(_fmt_mmss(secs), secs <= 60, w, h, assets_dir)
                 canvas.paste(ov, pos, ov)
 
-            for ch in characters:
+            for ch_idx, ch in enumerate(characters):
                 emotion = ch.get("emotion", "neutral")
                 action = ch.get("action", "idle")
                 walking = action in ("walk", "run") or ch.get("position") == "left_to_center"
@@ -461,7 +488,7 @@ def render_scene(
                     ch.get("position", "center"), w, h,
                     sprite.width, sprite.height,
                     mp if walking else progress, action,
-                    move_progress=mp if walking else None,
+                    move_progress=mp if walking else None, x_frac=slot_x.get(ch_idx),
                 )
                 if ch.get("talking") and action in ("idle", "idle_shake"):  # نطّة خفيفة مع الكلام
                     cy -= int(abs(math.sin(i / fps * math.pi * 2.4)) * 5)
@@ -473,10 +500,10 @@ def render_scene(
                     canvas.paste(sh_img, (cx + (alpha_box[0] + alpha_box[2]) // 2 - sw // 2, cy + alpha_box[3] - shh // 2), sh_img)
                 canvas.paste(sprite, (cx, cy), sprite)
                 head_num = str(ch.get("head_number") or "").strip()
-                if head_num:  # رقم فوق راس الشخصية (بيتحرك مع الـ sprite)
+                if head_num and not _is_zero_number(head_num):  # رقم فوق راس الشخصية (الصفر مخفي)
                     badge = _number_badge(head_num, max(22, int(target_h * 0.12)), str(assets_dir))
                     head_y = cy + (alpha_box[1] if alpha_box else 0)
-                    bx = cx + sprite.width // 2 - badge.width // 2
+                    bx = max(4, min(w - badge.width - 4, cx + sprite.width // 2 - badge.width // 2))
                     by = max(4, head_y - badge.height - 6)
                     canvas.paste(badge, (bx, by), badge)
 
