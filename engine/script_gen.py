@@ -95,7 +95,7 @@ def classify_gemini_error(e: Exception) -> tuple[str, str]:
     return "backoff", f"{type(e).__name__}: {msg[:100]}"
 
 ALLOWED_EMOTIONS = ["neutral", "talk", "happy", "sad", "shock", "angry", "thinking"]
-ALLOWED_ACTIONS = ["idle", "walk", "run", "idle_shake", "pop_in"]
+ALLOWED_ACTIONS = ["idle", "walk", "run", "idle_shake", "pop_in", "sit"]
 ALLOWED_CAMERAS = ["static", "zoom_in_slow", "snap_zoom_face", "pan_right", "pan_left"]
 ALLOWED_POSITIONS = ["left", "center", "right", "left_to_center"]
 
@@ -803,7 +803,7 @@ def generate_story_part(
 12. `sfx`: اختر من قائمة المؤثرات المتاحة فقط أو اتركه "" لو مفيش مناسب. `duration_hint` بالثواني من 4 إلى 10.
 13. ممنوع كلمة "يتبع" أو "نهاية الجزء" أو أي علامة استكمال في أي حقل. الفيديو قطعة واحدة متصلة.
 14. {_dialect_rule()}
-15. الحركة: `walk` لدخول/مشي عادي، `run` للهروب والمطاردة واللحظات المستعجلة أو الخطيرة (استخدمه بحساب، مش في كل مشهد). نوّع `camera` و`position` و`emotion` مع تصاعد الأحداث ولا تكرر نفس الاختيار أكتر من مشهدين ورا بعض.
+15. الحركة: `walk` لدخول/مشي عادي، `run` للهروب والمطاردة واللحظات المستعجلة أو الخطيرة (استخدمه بحساب، مش في كل مشهد). `sit` لقعاد الشخصية على كرسي في المشاهد الهادية (فصل، مكتب، محكمة، اجتماع، تحقيق، مطعم، انتظار، حوار) — للبشر فقط (مش حيوانات ولا سيارات) ومش مع مشي أو جري. نوّع `camera` و`position` و`emotion` مع تصاعد الأحداث ولا تكرر نفس الاختيار أكتر من مشهدين ورا بعض.
 {numbers_rule}
 17. العنوان `title`: قصير ومباشر (حد أقصى 60 حرف) من غير حرق للمفاجأة.
 18. العربيات: لو المشهد فيه شخص سايق عربية (سباق، مطاردة، سيارة فائقة...) اكتب `vehicle` = "sports_car" وخلّي السايق أول شخصية في `characters` (هيظهر جوه عربية رياضية بتدخل المشهد). ما تذكرش سيارة في `on_screen_text` أو التعليق كمشهد بصري إلا ومعاها `vehicle`. أي مشهد من غير سيارة اكتب `vehicle` = "none". القيم المسموحة: "sports_car" أو "none" فقط.
