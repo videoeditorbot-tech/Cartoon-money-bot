@@ -122,6 +122,7 @@ def get_response_schema() -> dict:
             "camera": {"type": "STRING", "enum": ALLOWED_CAMERAS},
             "duration_hint": {"type": "INTEGER"},
             "sfx": {"type": "STRING"},
+            "vehicle": {"type": "STRING", "enum": ["", "sports_car"]},  # "sports_car" = أول شخصية سايقة عربية رياضية
             "narration": {"type": "STRING"},
             "characters": {"type": "ARRAY", "items": character},
             "on_screen_text": {"type": "STRING"},
@@ -286,6 +287,8 @@ _SFX_KEYWORDS = [
     (re.compile(r"نبض"), ["heartbeat"]),
     (re.compile(r"الوقت\s+ينفد|الوقت\s+بينفد|عد[ّ]?اد|مؤقت"), ["tick_tock", "beep"]),
 ]
+# كابشن/تعليق عن سواقة عربية → لازم العربية تظهر فعلاً (والسواق جواها)
+_VEHICLE_RE = re.compile(r"سيار[ةه]|عربي[ةه]|سباق|سايق|بيسوق|يسوق|تسوق|يقود|بيقود|ليموزين|فيراري")
 _SPECIAL_BGS = {"bg_countdown"}  # خلفيات مش بتتوزّع عشوائياً (العدّاد بس)
 
 _AR_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")
@@ -572,6 +575,26 @@ def fill_cast(scenes: list[dict], outline: dict | None = None) -> None:
         solo_run = 0
 
 
+def assign_vehicles(scenes: list[dict], available_sfx: set[str] | None = None) -> None:
+    """
+    مشهد كابشنه/تعليقه عن سيارة/عربية/سباق/سواقة ومفيش عربية فيه → vehicle="sports_car":
+    الـ renderer يرسم عربية رياضية وراس أول شخصية (السواق) جواها، ونضيف مؤثر محرك لو مفيش مؤثر.
+    بيتنادى بعد fill_cast عشان الشخصيات تكون اتحددت. VEHICLE_AUTO=false لإيقافه.
+    """
+    if os.environ.get("VEHICLE_AUTO", "true").strip().lower() in ("0", "false", "off", "no"):
+        return
+    for sc in scenes:
+        chars = sc.get("characters") or []
+        if sc.get("vehicle") or not chars:
+            continue
+        if any(str(c.get("name", "")).startswith("car_") for c in chars):  # شخصية عربية موجودة أصلاً
+            continue
+        if _VEHICLE_RE.search(f"{sc.get('on_screen_text', '')} {sc.get('narration', '')}"):
+            sc["vehicle"] = "sports_car"
+            if not sc.get("sfx") and "car_engine_rev" in (available_sfx or set()):
+                sc["sfx"] = "car_engine_rev"
+
+
 def finalize_scenes(scenes: list[dict], assets_dir: str | None = None, outline: dict | None = None,
                     numbers: bool = False) -> list[dict]:
     """نقطة دخول واحدة: تنضيف نهائي لكل مشاهد الحلقة (آمن لو اتنادى أكتر من مرة)."""
@@ -583,6 +606,7 @@ def finalize_scenes(scenes: list[dict], assets_dir: str | None = None, outline: 
     diversify_backgrounds(scenes, set(avail["backgrounds"]))
     cast_from_narration(scenes, outline)
     fill_cast(scenes, outline)
+    assign_vehicles(scenes, set(avail["sfx"]))
     punch_up_opening(scenes, list(avail["sfx"]))
     calm_camera(scenes)
     if numbers:
@@ -775,6 +799,7 @@ def generate_story_part(
 15. الحركة: `walk` لدخول/مشي عادي، `run` للهروب والمطاردة واللحظات المستعجلة أو الخطيرة (استخدمه بحساب، مش في كل مشهد). نوّع `camera` و`position` و`emotion` مع تصاعد الأحداث ولا تكرر نفس الاختيار أكتر من مشهدين ورا بعض.
 {numbers_rule}
 17. العنوان `title`: قصير ومباشر (حد أقصى 60 حرف) من غير حرق للمفاجأة.
+18. العربيات: لو المشهد فيه شخص سايق عربية (سباق، مطاردة، سيارة فائقة...) اكتب `vehicle` = "sports_car" وخلّي السايق أول شخصية في `characters` (هيظهر جوه عربية رياضية بتدخل المشهد). ما تذكرش سيارة في `on_screen_text` أو التعليق كمشهد بصري إلا ومعاها `vehicle`. أي مشهد من غير سيارة اترك `vehicle` "".
 18. إيقاع الافتتاحية (أول جزء فقط): أول 45 ثانية (أول 8 مشاهد تقريباً) لازم تكون سريعة: جمل قصيرة 8 إلى 14 كلمة، قطع كل 4–5 ثواني، أول مشهدين هوك صادم أو سؤال محيّر، وممنوع المقدمات البطيئة والوصف الطويل. بعدها ارجع للإيقاع الطبيعي.
 19. حقل `summary`: ملخص من 3 إلى 5 جمل لأهم الأحداث اللي حصلت في هذا الجزء بالترتيب (مش وصف مشاهد) عشان الجزء اللي بعده يكمّل منها بدون تكرار.
 """
@@ -851,6 +876,7 @@ def generate_story_part(
             dur = 5
         sc["duration_hint"] = min(max(dur, 3), 12)
         sc["sfx"] = sc.get("sfx") if sc.get("sfx") in sfx_set else ""
+        sc["vehicle"] = "sports_car" if str(sc.get("vehicle") or "").startswith("sports_car") else ""
         sc["narration"] = (sc.get("narration") or "").strip()
         sc["on_screen_text"] = _clean_caption(sc.get("on_screen_text") or "")
         sc["characters"] = (sc.get("characters") or [])[:3]
