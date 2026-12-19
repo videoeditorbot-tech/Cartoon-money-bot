@@ -5,7 +5,7 @@ import tempfile
 from functools import lru_cache
 from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageFilter, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
 try:
     from engine.walk_frames import ensure_motion_frames
@@ -361,6 +361,21 @@ def layout_slots(characters: list[dict]) -> dict[int, float]:
     return {idx: slots[k] for k, idx in enumerate(order[:3])}
 
 
+def _ambient_tint(bg: Image.Image) -> tuple[int, int, int] | None:
+    """
+    تظبيط إضاءة الشخصيات على لون الخلفية: خلفية ليلية/غامقة ← الشخصيات أغمق شوية وأميل للأزرق،
+    خلفية دافية ← لمسة دفا. لو الخلفية فاتحة عادية ما بنغيّرش حاجة. AMBIENT_TINT=false لإلغائه.
+    """
+    if not _flag("AMBIENT_TINT", "true"):
+        return None
+    r, g, b = bg.resize((1, 1), Image.Resampling.BOX).getpixel((0, 0))[:3]
+    lum = 0.299 * r + 0.587 * g + 0.114 * b
+    f = 0.74 + 0.26 * min(1.0, lum / 150)  # غامق → 0.74، فاتح → 1.0
+    m = max(r, g, b, 1)
+    tint = tuple(min(255, int(255 * f * (0.9 + 0.1 * c / m))) for c in (r, g, b))
+    return None if min(tint) >= 246 else tint  # type: ignore[return-value]
+
+
 def _is_zero_number(text: str) -> bool:
     return text.isdigit() and int(text) == 0  # الصفر ما بيظهرش فوق الراس
 
@@ -427,6 +442,22 @@ def render_scene(
         scene.get("on_screen_text", ""), w, h, assets_dir,
         y_frac=0.02 if countdown else 0.08,  # فوق الساعة مش عليها
     )
+    tint = _ambient_tint(bg)
+    tint_cache: dict[tuple, tuple] = {}
+
+    def tinted(sprite: Image.Image) -> Image.Image:
+        if tint is None:
+            return sprite
+        key = (id(sprite), sprite.size)
+        hit = tint_cache.get(key)
+        if hit is None:  # بنحتفظ بالـ sprite الأصلي عشان الـ id ما يتكررش
+            rgb = ImageChops.multiply(sprite.convert("RGB"), Image.new("RGB", sprite.size, tint))
+            rgb.putalpha(sprite.getchannel("A"))
+            hit = tint_cache[key] = (sprite, rgb)
+        return hit[1]
+
+    # هزّة قصيرة في أول المشهد لو فيه صدمة/غضب (SHAKE_FX=false لإلغائها)
+    fx_shake = _flag("SHAKE_FX", "true") and any(c.get("emotion") in ("shock", "angry") for c in characters)
     target_h = int(h * (0.52 if len(characters) <= 2 else 0.46))  # 3 شخصيات: أصغر شوية عشان ما يتزاحموش
     subs = _subtitle_overlays(scene.get("narration", ""), w, h, assets_dir) if _flag("SUBTITLES", "false") else []
 
@@ -484,6 +515,7 @@ def render_scene(
                 sprite = resolve_character_sprite(
                     assets_p, ch.get("name", "hero"), emotion, sprite_action, i, fps, target_h
                 )
+                sprite = tinted(sprite)
                 cx, cy = compute_position(
                     ch.get("position", "center"), w, h,
                     sprite.width, sprite.height,
@@ -507,9 +539,18 @@ def render_scene(
                     by = max(4, head_y - badge.height - 6)
                     canvas.paste(badge, (bx, by), badge)
 
+            if fx_shake and i / fps < 0.4:
+                amp = 7 * (1 - (i / fps) / 0.4)
+                canvas = ImageChops.offset(canvas, int(math.sin(i * 2.3) * amp), int(math.cos(i * 3.1) * amp * 0.6))
             canvas = apply_camera(canvas, camera_mode, progress)
             if caption:
-                canvas.paste(caption[0], caption[1], caption[0])
+                k = min(1.0, (i + 1) / 4)  # ظهور تدريجي + طلوع بسيط في أول 4 فريمات
+                if k < 1.0:
+                    ov = caption[0].copy()
+                    ov.putalpha(ov.getchannel("A").point(lambda v, k=k: int(v * k)))
+                    canvas.paste(ov, (caption[1][0], caption[1][1] + int(12 * (1 - k))), ov)
+                else:
+                    canvas.paste(caption[0], caption[1], caption[0])
             if subs:
                 t = i / max(1, total_frames)
                 sub = next((o for end, o in subs if t <= end), subs[-1][1])
