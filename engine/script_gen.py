@@ -198,11 +198,34 @@ def punch_up_opening(scenes: list[dict], available_sfx: list[str] | None = None,
             break
         words = len((sc.get("narration") or "").split())
         t += max(3.0, words / 2.5)
-        if sc.get("camera") in (None, "", "static"):
+        chars = sc.get("characters") or []
+        if sc.get("camera") in (None, "", "static") and len(chars) < 3 and not _is_moving(chars):
             sc["camera"] = _OPENING_CAMERAS[k % len(_OPENING_CAMERAS)]
             k += 1
         if sfx_pool and not sc.get("sfx") and i % 3 == 0:
             sc["sfx"] = sfx_pool[(i // 3) % len(sfx_pool)]
+
+
+_CALM_CAMERAS = ["zoom_in_slow", "static", "pan_right", "zoom_in_slow", "pan_left", "static"]
+
+
+def calm_camera(scenes: list[dict]) -> None:
+    """
+    المشاهد الثابتة (static) بتبان ميتة؛ نوزّع عليها حركة كاميرا هادية (تقريب/بان خفيف) بالتناوب.
+    المشاهد اللي فيها 3 شخصيات أو حد بيمشي/بيجري بتفضل ثابتة عشان الأطراف ما تتقصش. AUTO_CAMERA=false لإلغائها.
+    """
+    if os.environ.get("AUTO_CAMERA", "true").strip().lower() in ("0", "false", "off", "no"):
+        return
+    k = 0
+    for sc in scenes:
+        if sc.get("camera") not in (None, "", "static"):
+            continue
+        chars = sc.get("characters") or []
+        if len(chars) >= 3 or _is_moving(chars):
+            sc["camera"] = "static"
+            continue
+        sc["camera"] = _CALM_CAMERAS[k % len(_CALM_CAMERAS)]
+        k += 1
 
 
 def pick_thumbnail_scene(scenes: list[dict]) -> dict | None:
@@ -483,6 +506,37 @@ def cast_from_narration(scenes: list[dict], outline: dict | None = None) -> None
         sc["characters"] = chars
 
 
+def propagate_head_numbers(scenes: list[dict], outline: dict | None = None) -> None:
+    """
+    في حلقات الأرقام: كل شخصية لازم يبقى لها رقم في كل مشهد تظهر فيه. لو Gemini نسي:
+      1) ناخد آخر رقم معروف لنفس الشخصية (الرقم بيفضل لحد ما القصة تغيّره).
+      2) لو لسه ما اتحددش قبل كده: أول رقم ظهر لها بعد كده (للمشاهد الأولى).
+      3) وإلا رقمها من خطة القصة.
+    الصفر "0" رقم حقيقي (بيتحفظ) لكن الرندر بيخفيه.
+    """
+    known: dict[str, str] = {}
+    for sc in scenes:  # تمريرة أمامية
+        for c in sc.get("characters") or []:
+            n = c.get("name")
+            if not n:
+                continue
+            if c.get("head_number"):
+                known[n] = c["head_number"]
+            elif n in known:
+                c["head_number"] = known[n]
+    first: dict[str, str] = {}
+    for sc in scenes:
+        for c in sc.get("characters") or []:
+            if c.get("name") and c.get("head_number") and c["name"] not in first:
+                first[c["name"]] = c["head_number"]
+    from_outline = {c.get("name"): _clean_head_number(c.get("number")) for c in (outline or {}).get("characters", []) if c.get("name")}
+    for sc in scenes:  # تمريرة خلفية للمشاهد الأولى + الخطة
+        for c in sc.get("characters") or []:
+            n = c.get("name")
+            if n and not c.get("head_number"):
+                c["head_number"] = first.get(n) or from_outline.get(n) or ""
+
+
 def fill_cast(scenes: list[dict], outline: dict | None = None) -> None:
     """
     لو شخصية واحدة ظاهرة مشهدين ورا بعض، نضيف شخصية تانية (اللي ظهرت قريب، ثم من طاقم الخطة) واقفة بتتفاعل
@@ -518,7 +572,8 @@ def fill_cast(scenes: list[dict], outline: dict | None = None) -> None:
         solo_run = 0
 
 
-def finalize_scenes(scenes: list[dict], assets_dir: str | None = None, outline: dict | None = None) -> list[dict]:
+def finalize_scenes(scenes: list[dict], assets_dir: str | None = None, outline: dict | None = None,
+                    numbers: bool = False) -> list[dict]:
     """نقطة دخول واحدة: تنضيف نهائي لكل مشاهد الحلقة (آمن لو اتنادى أكتر من مرة)."""
     assets_dir = assets_dir or os.environ.get("ASSETS_DIR", "assets")
     avail = scan_assets(assets_dir)
@@ -526,9 +581,12 @@ def finalize_scenes(scenes: list[dict], assets_dir: str | None = None, outline: 
         sc["on_screen_text"] = _clean_caption(sc.get("on_screen_text", ""))
     fix_scene_consistency(scenes, set(avail["backgrounds"]), set(avail["sfx"]), len(avail["characters"]))
     diversify_backgrounds(scenes, set(avail["backgrounds"]))
-    punch_up_opening(scenes, list(avail["sfx"]))
     cast_from_narration(scenes, outline)
     fill_cast(scenes, outline)
+    punch_up_opening(scenes, list(avail["sfx"]))
+    calm_camera(scenes)
+    if numbers:
+        propagate_head_numbers(scenes, outline)
     diversify_scenes(scenes)
     normalize_countdowns(scenes)
     return scenes
@@ -684,7 +742,8 @@ def generate_story_part(
     numbers_rule = (
         "16. أرقام فوق الرؤوس (`head_number`): هذه الحلقة فيها أرقام بتظهر فوق راس كل شخصية. اكتب لكل شخصية في كل مشهد رقمها في "
         "`head_number` بأرقام إنجليزية فقط (0-9) مثل 12578486، وخلّي رقم كل شخصية ثابت في المشاهد إلا لو القصة بتغيّره "
-        "(غيّره وقت الحدث نفسه). ممكن تكرر نفس الشخصية المتاحة في أكتر من مكان في المشهد بأرقام مختلفة لتمثيل ناس كتير."
+        "(غيّره وقت الحدث نفسه). لازم كل شخصية ظاهرة في أي مشهد يكون ليها `head_number` (ما تسيبش شخصية من غير رقم)، "
+        "وللي رقمه صفر اكتب \"0\" (البوت مش بيظهر الصفر فوق الراس). ممكن تكرر نفس الشخصية المتاحة في أكتر من مكان في المشهد بأرقام مختلفة لتمثيل ناس كتير."
         if use_numbers
         else "16. لا تكتب `head_number` أبداً (اتركه \"\" في كل الشخصيات): الحلقة دي من غير أرقام فوق الرؤوس."
     )
