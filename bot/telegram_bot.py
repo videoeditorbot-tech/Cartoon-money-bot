@@ -5,7 +5,7 @@ from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandl
 
 from telegram.ext import CallbackQueryHandler
 
-from bot.controls import RECOVER_KB, SENDLAST_KB, JobManager, is_admin, load_job_state, register
+from bot.controls import RECOVER_KB, ChatShim, save_job_state, SENDLAST_KB, JobManager, is_admin, load_job_state, register
 from storage.telegram_vault import TelegramVaultManager
 
 jobs = JobManager()
@@ -187,18 +187,38 @@ async def on_recover_button(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 
 
 async def on_startup(app: Application) -> None:
-    """بعد أي restart: لو فيه حلقة ناقصة ابعت للأدمن تنبيه بـ /continue."""
+    """
+    بعد أي restart/وقوع للسيرفر: لو فيه حلقة ناقصة بنكمّلها تلقائياً من آخر نقطة (AUTO_RESUME=false لإلغاء ده).
+    حماية من لفة لا نهائية: بعد AUTO_RESUME_RESTARTS (افتراضي 15) استكمالات ورا بعض من غير ما تخلص، بنقف ونسيب لك الزر.
+    """
     st = load_job_state()
     if not st:
         return
+    chat_id = st["chat_id"]
+    auto = os.environ.get("AUTO_RESUME", "true").strip().lower() not in ("0", "false", "off", "no")
+    n = int(st.get("auto_resumes", 0)) + 1
+    limit = int(os.environ.get("AUTO_RESUME_RESTARTS", "15"))
     try:
+        if not auto or n > limit:
+            why = "الاستكمال التلقائي متوقف" if not auto else f"وقفت الاستكمال التلقائي بعد {limit} محاولات"
+            await app.bot.send_message(
+                chat_id,
+                f"♻️ السيرفر اتعمله restart وفيه حلقة ناقصة: {st['topic'][:80]}\n({why}) اضغط استكمال لو عايز تكمّلها.",
+                reply_markup=RECOVER_KB,
+            )
+            return
+        shim = ChatShim(app.bot, chat_id)
         await app.bot.send_message(
-            st["chat_id"],
-            f"♻️ السيرفر اتعمله restart وفيه حلقة ناقصة: {st['topic'][:80]}\nابعت /continue عشان أكمّلها من آخر نقطة.",
-            reply_markup=RECOVER_KB,
-        )
-    except Exception:  # noqa: BLE001
-        pass
+            chat_id, f"♻️ السيرفر اتعمله restart. هكمّل الحلقة تلقائياً من آخر نقطة (المرة {n}/{limit}):\n{st['topic'][:80]}")
+        kwargs = {**_job_kwargs(), **st.get("kwargs", {}), "resume": True}
+        vault = await _make_vault(shim)
+        await jobs.start(shim, st["topic"], vault=vault, **kwargs)
+        save_job_state(chat_id, st["topic"], kwargs, auto_resumes=n)
+    except Exception as e:  # noqa: BLE001
+        try:
+            await app.bot.send_message(chat_id, f"⚠️ تعذّر الاستكمال التلقائي: {str(e)[:150]}", reply_markup=RECOVER_KB)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 async def index_upload(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
