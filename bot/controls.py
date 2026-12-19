@@ -40,12 +40,21 @@ RESUME_KB = InlineKeyboardMarkup([[InlineKeyboardButton("▶️ استئناف",
 JOB_STATE = Path("temp") / "job_state.json"
 
 
-def save_job_state(chat_id: int, topic: str, kwargs: dict) -> None:
+def save_job_state(chat_id: int, topic: str, kwargs: dict, auto_resumes: int | None = None) -> None:
+    """auto_resumes: عدد مرات الاستكمال التلقائي بعد restart (None = احتفظ بالقديم لو ده استكمال، وصفّره لو حلقة جديدة)."""
     try:
+        if auto_resumes is None:
+            prev = {}
+            try:
+                prev = json.loads(JOB_STATE.read_text(encoding="utf-8"))
+            except Exception:  # noqa: BLE001
+                pass
+            auto_resumes = int(prev.get("auto_resumes", 0)) if kwargs.get("resume") else 0
         JOB_STATE.parent.mkdir(parents=True, exist_ok=True)
         safe = {k: v for k, v in kwargs.items() if isinstance(v, (str, int, float, bool)) and k != "resume"}
         tmp = JOB_STATE.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"chat_id": chat_id, "topic": topic, "kwargs": safe}, ensure_ascii=False), encoding="utf-8")
+        tmp.write_text(json.dumps({"chat_id": chat_id, "topic": topic, "kwargs": safe, "auto_resumes": auto_resumes},
+                                  ensure_ascii=False), encoding="utf-8")
         os.replace(tmp, JOB_STATE)
     except Exception:  # noqa: BLE001
         pass
@@ -61,6 +70,36 @@ def load_job_state() -> dict | None:
 
 def clear_job_state() -> None:
     JOB_STATE.unlink(missing_ok=True)
+
+
+class _ShimMessage:
+    def __init__(self, bot, chat_id):
+        self._bot, self._chat_id = bot, chat_id
+
+    async def reply_text(self, text, **kw):
+        return await self._bot.send_message(self._chat_id, text, **kw)
+
+    async def reply_video(self, video, **kw):
+        return await self._bot.send_video(self._chat_id, video, **kw)
+
+    async def reply_document(self, document, **kw):
+        return await self._bot.send_document(self._chat_id, document, **kw)
+
+    async def reply_photo(self, photo, **kw):
+        return await self._bot.send_photo(self._chat_id, photo, **kw)
+
+
+class ChatShim:
+    """بديل خفيف لـ Update: بنبدأ الإنتاج من غير رسالة من المستخدم (استكمال تلقائي بعد restart)."""
+
+    def __init__(self, bot, chat_id: int):
+        from types import SimpleNamespace
+        self.effective_chat = SimpleNamespace(id=chat_id)
+        self.effective_user = None
+        self.effective_message = _ShimMessage(bot, chat_id)
+
+
+AUTO_RESUME_MAX = int(os.getenv("AUTO_RESUME_MAX", "20"))  # أقصى عدد محاولات استكمال تلقائي جوه نفس التشغيل
 
 
 HELP_ASSETS = (
@@ -130,10 +169,32 @@ class JobManager:
                 pass
 
         try:
-            result = await run_cartoon_episode_pipeline(
-                topic=topic, vault=vault, on_progress=on_progress,
-                cancel_event=self.cancel_event, pause_event=self.pause_event, assets_dir=ASSETS_DIR, **kwargs,
-            )
+            attempt = 0
+            while True:
+                run_kwargs = {**kwargs, "resume": True} if attempt else dict(kwargs)
+                try:
+                    result = await run_cartoon_episode_pipeline(
+                        topic=topic, vault=vault, on_progress=on_progress,
+                        cancel_event=self.cancel_event, pause_event=self.pause_event, assets_dir=ASSETS_DIR, **run_kwargs,
+                    )
+                    break
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:  # noqa: BLE001
+                    attempt += 1
+                    # أخطاء إعداد مش هتتحل بالإعادة (مفتاح غلط) → ما نلفّش
+                    if attempt > AUTO_RESUME_MAX or self.cancel_event.is_set() or "GEMINI_API_KEY" in str(e):
+                        raise
+                    delay = min(30 * attempt, 300)
+                    last["text"] = ""
+                    try:
+                        await status.edit_text(
+                            f"⚠️ حصل عطل: {str(e)[:160]}\n♻️ هكمّل تلقائياً من آخر نقطة بعد {delay}ث "
+                            f"(محاولة {attempt}/{AUTO_RESUME_MAX}) — المشاهد اللي خلصت مش هتتعاد.",
+                            reply_markup=self._kb())
+                    except Exception:  # noqa: BLE001
+                        pass
+                    await asyncio.sleep(delay)
             await status.edit_text(f"✅ خلص: {result['title']} ({result['total_scenes']} مشهد)")
             parts = [Path(p) for p in result.get("final_parts") or [result["final_video_path"]]]
             sent = 0
@@ -154,15 +215,16 @@ class JobManager:
                 except Exception as e:  # noqa: BLE001
                     await update.effective_message.reply_text(f"⚠️ تعذّر إرسال الجزء {n}: {str(e)[:150]}")
             thumb = result.get("thumbnail_path")
-            if thumb and Path(thumb).exists():  # كـ ملف عشان ما تتضغطش (يوتيوب بيقبل لحد 2MB)
+            if thumb and Path(thumb).exists():
+                titles = result.get("titles") or []
+                cap = "🖼️ صورة مصغّرة مقترحة (1280x720)"
+                if titles:
+                    cap += "\n🏷️ عناوين مقترحة (≤60 حرف):\n" + "\n".join(f"{i}) {t}" for i, t in enumerate(titles, 1))
                 try:
                     with open(thumb, "rb") as f:
-                        await update.effective_message.reply_document(
-                            f, filename="thumbnail.jpg",
-                            caption=f"🖼️ الصورة المصغرة المقترحة (1280x720)\n✍️ العنوان ({len(result['title'])} حرف): {result['title']}\n🔤 نص الصورة: {result.get('thumbnail_text', '')}",
-                            read_timeout=120, write_timeout=120, connect_timeout=30)
+                        await update.effective_message.reply_photo(f, caption=cap[:1000])
                 except Exception as e:  # noqa: BLE001
-                    await update.effective_message.reply_text(f"⚠️ تعذّر إرسال الصورة المصغرة: {str(e)[:150]}")
+                    await update.effective_message.reply_text(f"⚠️ تعذّر إرسال الصورة المصغّرة: {str(e)[:120]}")
             if len(parts) > 1 and sent:
                 await update.effective_message.reply_text(
                     "🧩 الفيديو اتقسّم بسبب حد تليجرام (50MB). لدمج الأجزاء بدون فقد جودة:\n"
