@@ -95,7 +95,7 @@ def classify_gemini_error(e: Exception) -> tuple[str, str]:
     return "backoff", f"{type(e).__name__}: {msg[:100]}"
 
 ALLOWED_EMOTIONS = ["neutral", "talk", "happy", "sad", "shock", "angry", "thinking"]
-ALLOWED_ACTIONS = ["idle", "walk", "idle_shake", "pop_in"]
+ALLOWED_ACTIONS = ["idle", "walk", "run", "idle_shake", "pop_in"]
 ALLOWED_CAMERAS = ["static", "zoom_in_slow", "snap_zoom_face", "pan_right", "pan_left"]
 ALLOWED_POSITIONS = ["left", "center", "right", "left_to_center"]
 
@@ -169,6 +169,58 @@ def head_numbers_enabled(topic: str) -> bool:
     )
 
 
+def short_title(t: str, limit: int = 60) -> str:
+    """عنوان قصير ومباشر يظهر كامل على الموبايل (نصيحة يوتيوب: 50–60 حرف)."""
+    t = re.sub(r"\s+", " ", (t or "").strip().strip("\"'«»“”"))
+    if len(t) <= limit:
+        return t
+    cut = t[:limit]
+    if " " in cut[limit // 2:]:
+        cut = cut[:cut.rfind(" ")]
+    return cut.rstrip(" ،,:;-–—؟?!.") + "…"
+
+
+_OPENING_CAMERAS = ["snap_zoom_face", "zoom_in_slow", "pan_right", "snap_zoom_face", "pan_left"]
+_SFX_PREF = ("whoosh", "swoosh", "hit", "impact", "boom", "pop", "ding", "click", "creak")
+
+
+def punch_up_opening(scenes: list[dict], available_sfx: list[str] | None = None, seconds: float = 45.0) -> None:
+    """
+    أول 45 ثانية (فيها غالباً بيحصل الخروج): نكسر الرتابة بحركات كاميرا متنوعة بدل static، ونحط مؤثر قصير
+    كل ~3 مشاهد لو فيه مؤثرات على السيرفر. OPENING_PUNCH=false لإيقافها.
+    """
+    if os.environ.get("OPENING_PUNCH", "true").strip().lower() in ("0", "false", "off", "no"):
+        return
+    sfx_pool = [n for pref in _SFX_PREF for n in (available_sfx or []) if pref in n.lower()]
+    t, k = 0.0, 0
+    for i, sc in enumerate(scenes):
+        if t >= seconds:
+            break
+        words = len((sc.get("narration") or "").split())
+        t += max(3.0, words / 2.5)
+        if sc.get("camera") in (None, "", "static"):
+            sc["camera"] = _OPENING_CAMERAS[k % len(_OPENING_CAMERAS)]
+            k += 1
+        if sfx_pool and not sc.get("sfx") and i % 3 == 0:
+            sc["sfx"] = sfx_pool[(i // 3) % len(sfx_pool)]
+
+
+def pick_thumbnail_scene(scenes: list[dict]) -> dict | None:
+    """أنسب مشهد للصورة المصغّرة: انفعال قوي + أكتر من شخصية + قرب الذروة (55–85% من القصة)."""
+    if not scenes:
+        return None
+    best, best_score = None, -1.0
+    n = len(scenes)
+    for i, sc in enumerate(scenes):
+        chars = sc.get("characters") or []
+        score = 2.0 * (len(chars) >= 2) + 0.5 * bool(sc.get("on_screen_text"))
+        score += 2.0 * any(c.get("emotion") in ("shock", "angry", "sad") for c in chars)
+        score += 1.5 * (0.55 <= i / n <= 0.85)
+        if score > best_score:
+            best, best_score = sc, score
+    return best
+
+
 def get_outline_schema() -> dict:
     return {
         "type": "OBJECT",
@@ -187,7 +239,8 @@ def get_outline_schema() -> dict:
                 "end_state": {"type": "STRING"}}, "required": ["part", "goal", "key_events", "end_state"]}},
             "ending": {"type": "STRING"},
             "moral": {"type": "STRING"},
-            "thumbnail_text": {"type": "STRING"},  # كلمة/كلمتين كبار للصورة المصغرة
+            "titles": {"type": "ARRAY", "items": {"type": "STRING"}},
+            "thumbnail_text": {"type": "STRING"},
         },
         "required": ["title", "logline", "setting", "characters", "twist", "clues", "parts", "ending", "moral"],
     }
@@ -280,7 +333,7 @@ def normalize_countdowns(scenes: list[dict], start_seconds: int | None = None) -
         cur = nxt
         # الشخصية بتتحط على اليمين عشان ما تغطيش أرقام العدّاد اللي في نص الشاشة
         chars = sc.get("characters") or []
-        if len(chars) == 1 and chars[0].get("position") == "center" and chars[0].get("action") != "walk":
+        if len(chars) == 1 and chars[0].get("position") == "center" and chars[0].get("action") not in ("walk", "run"):
             chars[0]["position"] = "right"
 
 
@@ -394,7 +447,7 @@ def _free_spots(chars: list[dict]) -> list[str]:
 
 
 def _is_moving(chars: list[dict]) -> bool:
-    return any(c.get("action") == "walk" or c.get("position") == "left_to_center" for c in chars)
+    return any(c.get("action") in ("walk", "run") or c.get("position") == "left_to_center" for c in chars)
 
 
 def cast_from_narration(scenes: list[dict], outline: dict | None = None) -> None:
@@ -465,74 +518,6 @@ def fill_cast(scenes: list[dict], outline: dict | None = None) -> None:
         solo_run = 0
 
 
-# ----------------------------------------------------------------- عنوان قصير + أول 45 ثانية أسرع
-TITLE_MAX = int(os.environ.get("TITLE_MAX", "60"))
-
-
-def shorten_title(title: str, limit: int | None = None) -> str:
-    """عنوان يوتيوب قصير: بيقص على حد كلمة (مش في نصها) ويشيل علامات الترقيم الزايدة في الآخر."""
-    limit = limit or TITLE_MAX
-    t = re.sub(r"\s+", " ", (title or "")).strip().strip("\"'«»“”")
-    t = re.sub(r"\s*[-–—:|]\s*(?:ال)?جزء\s*\S+\s*$", "", t)  # "... - الجزء 1"
-    if len(t) <= limit:
-        return t
-    cut = t[:limit + 1]
-    sp = cut.rfind(" ")
-    cut = cut[:sp] if sp >= int(limit * 0.5) else t[:limit]
-    return cut.rstrip(" ،,:;-–—|.…")
-
-
-def clean_thumb_text(text: str, fallback_title: str = "") -> str:
-    """نص الصورة المصغرة: كلمتين-تلاتة بالكتير و20 حرف."""
-    t = re.sub(r"\s+", " ", (text or "")).strip().strip("\"'«»“”")
-    if not t:
-        t = " ".join((fallback_title or "").split()[:2])
-    words = t.split()[:3]
-    while words and len(" ".join(words)) > 20:
-        words.pop()
-    return " ".join(words) or t[:20]
-
-
-FAST_INTRO_SECONDS = float(os.environ.get("INTRO_SECONDS", "45"))
-INTRO_TTS_RATE = os.environ.get("INTRO_TTS_RATE", "+18%")  # سرعة الراوي في أول 45 ثانية (الافتراضي العادي +5%)
-_INTRO_SFX = ["reveal_sting", "heartbeat", "suspense", "whoosh", "drumroll", "record_scratch", "creak", "boom"]
-_INTRO_CAMS = ["snap_zoom_face", "zoom_in_slow", "pan_right", "pan_left"]
-
-
-def speed_up_intro(scenes: list[dict], available_sfx: set[str] | None = None) -> None:
-    """
-    أول INTRO_SECONDS ثانية (افتراضي 45) من الفيديو أسرع عشان المشاهد ما يخرجش:
-      • المشاهد قصيرة (duration_hint ≤ 5) وصوت الراوي أسرع (tts_rate).
-      • أول مشهد بيبدأ بـ snap_zoom وما فيش مشهدين ورا بعض بنفس الكاميرا ولا static.
-      • مؤثر صوتي في المشهد الأول وكل تالت مشهد لو في مؤثر مناسب متاح.
-    FAST_INTRO=false لإيقافه.
-    """
-    if os.environ.get("FAST_INTRO", "true").strip().lower() in ("0", "false", "off", "no"):
-        return
-    sfx_pool = [n for n in _INTRO_SFX if n in (available_sfx or set())]
-    elapsed, prev_cam, k = 0.0, None, 0
-    for i, sc in enumerate(scenes):
-        if elapsed >= FAST_INTRO_SECONDS:
-            break
-        sc["tts_rate"] = INTRO_TTS_RATE
-        try:
-            sc["duration_hint"] = min(int(sc.get("duration_hint") or 5), 5)
-        except (TypeError, ValueError):
-            sc["duration_hint"] = 5
-        elapsed += _estimate_seconds(sc) / 1.12  # الصوت الأسرع بيقصّر المشهد حوالي 12%
-        if sc.get("background") not in _SPECIAL_BGS:
-            cam = sc.get("camera")
-            if i == 0:
-                cam = "snap_zoom_face"
-            elif cam in (None, "static") or cam == prev_cam:
-                cam = next(c for c in _INTRO_CAMS[k % len(_INTRO_CAMS):] + _INTRO_CAMS if c != prev_cam)
-                k += 1
-            sc["camera"] = cam
-        prev_cam = sc.get("camera")
-        if sfx_pool and not sc.get("sfx") and (i == 0 or i % 3 == 0):
-            sc["sfx"] = sfx_pool[(i // 3) % len(sfx_pool)]
-
-
 def finalize_scenes(scenes: list[dict], assets_dir: str | None = None, outline: dict | None = None) -> list[dict]:
     """نقطة دخول واحدة: تنضيف نهائي لكل مشاهد الحلقة (آمن لو اتنادى أكتر من مرة)."""
     assets_dir = assets_dir or os.environ.get("ASSETS_DIR", "assets")
@@ -541,10 +526,10 @@ def finalize_scenes(scenes: list[dict], assets_dir: str | None = None, outline: 
         sc["on_screen_text"] = _clean_caption(sc.get("on_screen_text", ""))
     fix_scene_consistency(scenes, set(avail["backgrounds"]), set(avail["sfx"]), len(avail["characters"]))
     diversify_backgrounds(scenes, set(avail["backgrounds"]))
+    punch_up_opening(scenes, list(avail["sfx"]))
     cast_from_narration(scenes, outline)
     fill_cast(scenes, outline)
     diversify_scenes(scenes)
-    speed_up_intro(scenes, set(avail["sfx"]))
     normalize_countdowns(scenes)
     return scenes
 
@@ -595,8 +580,7 @@ def generate_outline(
    - كل شخصية لازم تظهر في 3 مشاهد على الأقل، وفي كل حدث من key_events اذكر مين الحاضرين فيه بين قوسين، وخلّي أغلب الأحداث فيها شخصيتين أو تلاتة (حوار، مواجهة، رد فعل) مش البطل لوحده.
 6. أسماء الشخصيات (name) إنجليزية snake_case. اكتب الخطة بالعربية البسيطة (القيم النصية).
 {numbers_rule_outline}
-8. العنوان (title): قصير ومباشر بحد أقصى 60 حرف (الأفضل 50-60)، يركز على لغز أو تحذير أو سؤال، من غير تفاصيل كتير ولا جمل طويلة ولا "الجزء كذا". الجزء المشوّق لازم يظهر في أول كلمات العنوان.
-9. نص الصورة المصغرة (thumbnail_text): كلمة أو كلمتين بس (حد أقصى 3 كلمات و20 حرف) بتعبّر عن الصدمة أو اللغز (مثال: "ماتفتحش الباب!"، "الساعة 3:00"). لازم تكون مختلفة عن العنوان مش نسخة منه.
+8. العنوان: قصير ومباشر (حد أقصى 60 حرف) يركّز على اللغز أو التحذير من غير تفاصيل كتير ومن غير حرق للمفاجأة. اكتب 3 خيارات مختلفة في `titles` (وأفضلها في `title`). واكتب `thumbnail_text`: كلمة أو كلمتين أو تلاتة بالكتير بخط كبير للصورة المصغّرة (مثال: «لا تصدّقه!»).
 """
     prompt = f"""
 فكرة القصة: {topic}
@@ -619,6 +603,10 @@ def generate_outline(
     data = json.loads(response.text)
     if not data.get("parts"):
         raise ValueError("خطة القصة بدون أجزاء.")
+    data["title"] = short_title(data.get("title", ""))
+    data["titles"] = [short_title(x) for x in (data.get("titles") or []) if x][:3] or [data["title"]]
+    words = (data.get("thumbnail_text") or "").split()
+    data["thumbnail_text"] = " ".join(words[:3])[:24]
     return data
 
 
@@ -725,10 +713,11 @@ def generate_story_part(
 12. `sfx`: اختر من قائمة المؤثرات المتاحة فقط أو اتركه "" لو مفيش مناسب. `duration_hint` بالثواني من 4 إلى 10.
 13. ممنوع كلمة "يتبع" أو "نهاية الجزء" أو أي علامة استكمال في أي حقل. الفيديو قطعة واحدة متصلة.
 14. {_dialect_rule()}
-15. نوّع `camera` و`position` و`emotion` مع تصاعد الأحداث ولا تكرر نفس الاختيار أكتر من مشهدين ورا بعض.
+15. الحركة: `walk` لدخول/مشي عادي، `run` للهروب والمطاردة واللحظات المستعجلة أو الخطيرة (استخدمه بحساب، مش في كل مشهد). نوّع `camera` و`position` و`emotion` مع تصاعد الأحداث ولا تكرر نفس الاختيار أكتر من مشهدين ورا بعض.
 {numbers_rule}
-17. حقل `summary`: ملخص من 3 إلى 5 جمل لأهم الأحداث اللي حصلت في هذا الجزء بالترتيب (مش وصف مشاهد) عشان الجزء اللي بعده يكمّل منها بدون تكرار.
-18. حقل `title`: عنوان قصير ومباشر بحد أقصى 60 حرف (50-60)، يركز على اللغز أو التحذير، والجزء المشوّق في أوله، من غير تفاصيل كتير.
+17. العنوان `title`: قصير ومباشر (حد أقصى 60 حرف) من غير حرق للمفاجأة.
+18. إيقاع الافتتاحية (أول جزء فقط): أول 45 ثانية (أول 8 مشاهد تقريباً) لازم تكون سريعة: جمل قصيرة 8 إلى 14 كلمة، قطع كل 4–5 ثواني، أول مشهدين هوك صادم أو سؤال محيّر، وممنوع المقدمات البطيئة والوصف الطويل. بعدها ارجع للإيقاع الطبيعي.
+19. حقل `summary`: ملخص من 3 إلى 5 جمل لأهم الأحداث اللي حصلت في هذا الجزء بالترتيب (مش وصف مشاهد) عشان الجزء اللي بعده يكمّل منها بدون تكرار.
 """
 
     if part_number == total_parts:
@@ -744,10 +733,7 @@ def generate_story_part(
             "بدون كلمة يتبع وبدون تلخيص ختامي، وبدون ما تكشف المفاجأة الكبرى بدري."
         )
     opening_rule = (
-        "هذا أول جزء: ابدأ بهوك قوي في أول مشهدين، ثم عرّف بالبطل والمكان والمشكلة بسرعة ووضوح.\n"
-        "أول 45 ثانية (حوالي أول 9 مشاهد) هي الأهم لإبقاء المشاهد: كل مشهد فيها 8 إلى 14 كلمة فقط وduration_hint من 3 لـ 5، "
-        "وكل مشهد يقدّم حدث أو معلومة جديدة (ممنوع وصف أو تأمل أو تكرار)، والمشهد الأول لازم يبدأ بأكثر لحظة مشوّقة أو غريبة أو سؤال يشدّ المشاهد، "
-        "ونوّع camera و position وemotion في كل مشهد، وغيّر المكان (الخلفية) كل مشهدين أو تلاتة لو القصة تسمح، واستخدم sfx في المشاهد الأولى كلما أمكن."
+        "هذا أول جزء: ابدأ بهوك قوي في أول مشهدين، ثم عرّف بالبطل والمكان والمشكلة بسرعة ووضوح."
         if part_number == 1
         else "هذا جزء من وسط/نهاية القصة: كمّل مباشرة من آخر حدث في ملخص ما سبق من غير مقدمات ولا إعادة."
     )
@@ -788,6 +774,7 @@ def generate_story_part(
         raise ValueError("Gemini رجّع رد فاضي (غالباً فلتر أمان أو ضغط على الـ API).")
 
     data = json.loads(response.text)
+    data["title"] = short_title(data.get("title", ""))
     scenes = data.get("scenes") or []
     if not scenes:
         raise ValueError("Gemini لم يُرجع أي مشاهد.")
