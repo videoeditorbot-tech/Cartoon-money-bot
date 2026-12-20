@@ -32,6 +32,14 @@ _KW = dict(read_timeout=300, write_timeout=300, connect_timeout=30)
 
 
 # ---------------------------------------------------------------- القايمة
+async def safe_answer(q, *args, **kwargs) -> None:
+    """q.answer من غير ما يوقف الـ handler لو الضغطة قديمة (Query is too old بعد restart)."""
+    try:
+        await q.answer(*args, **kwargs)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def list_episodes(index: dict) -> list[dict]:
     """كل الحلقات من فهرس المخزن، الأحدث الأول. الحلقات القديمة (من غير manifest) ليها المضغوطة بس."""
     eps: list[dict] = []
@@ -239,9 +247,9 @@ def register_episodes(app, jobs) -> None:
     async def on_page(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         q = update.callback_query
         if not is_admin(update):
-            await q.answer("مش مسموحلك", show_alert=True)
+            await safe_answer(q, "مش مسموحلك", show_alert=True)
             return
-        await q.answer()
+        await safe_answer(q)
         vault, eps = await _load(update)
         if vault is None or not eps:
             return
@@ -254,9 +262,9 @@ def register_episodes(app, jobs) -> None:
     async def on_pick(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         q = update.callback_query
         if not is_admin(update):
-            await q.answer("مش مسموحلك", show_alert=True)
+            await safe_answer(q, "مش مسموحلك", show_alert=True)
             return
-        await q.answer()
+        await safe_answer(q)
         vault, eps = await _load(update)
         if vault is None:
             return
@@ -281,9 +289,9 @@ def register_episodes(app, jobs) -> None:
     async def on_get(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         q = update.callback_query
         if not is_admin(update):
-            await q.answer("مش مسموحلك", show_alert=True)
+            await safe_answer(q, "مش مسموحلك", show_alert=True)
             return
-        await q.answer("تمام، جاري التجهيز...")
+        await safe_answer(q, "تمام، جاري التجهيز...")
         vault, eps = await _load(update)
         if vault is None:
             return
