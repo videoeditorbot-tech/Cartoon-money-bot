@@ -22,7 +22,7 @@ try:
 except Exception:  # noqa: BLE001
     _HAS_ARABIC = False
 
-from engine import outfits, seating
+from engine import outfits, props, scene_objects, seating
 
 BG_MARGIN = 1.25  # الخلفية أكبر من الإطار بـ 25% لحركة الـ Parallax
 
@@ -92,8 +92,8 @@ def resolve_character_sprite(
     الصور بتتحمّل وتتحجّم مرة واحدة (cache) بدل كل فريم.
     """
     folder = assets_dir / "characters" / char_name
-    if not seating.is_humanoid(char_name):
-        outfit = ""  # الأزياء للبشر فقط
+    if not outfits.can_wear(char_name):
+        outfit = ""  # الأزياء للبشر فقط (مش الحيوانات ولا العربيات ولا الروبوتات)
 
     if action == "sit" and seating.is_humanoid(char_name):
         for nm in (f"{emotion}.png", "neutral.png"):
@@ -417,6 +417,12 @@ def _countdown_overlay(text: str, urgent: bool, w: int, h: int, assets_dir: str)
 
 
 # ---------------------------------------------------------------- render
+@lru_cache(maxsize=32)
+def _prop_geom(assets_dir: str, name: str) -> dict:
+    """هندسة الشخصية (إيدين/بق/ودن) لتركيب الأغراض عليها."""
+    return outfits.char_geometry(str(Path(assets_dir) / "characters" / name / "neutral.png"))
+
+
 def render_scene(
     scene: dict,
     audio_path: str,
@@ -476,6 +482,10 @@ def render_scene(
     # هزّة قصيرة في أول المشهد لو فيه صدمة/غضب (SHAKE_FX=false لإلغائها)
     fx_shake = _flag("SHAKE_FX", "true") and any(c.get("emotion") in ("shock", "angry") for c in characters)
     target_h = int(h * (0.52 if len(characters) <= 2 else 0.46))  # 3 شخصيات: أصغر شوية عشان ما يتزاحموش
+    scene_objs = [o for o in (scene.get("objects") or []) if isinstance(o, dict)]
+    floor_y = int(h * 0.88) - int(target_h * 0.02)
+    _POSF = {"left": 0.22, "center": 0.5, "right": 0.78, "left_to_center": 0.42}
+    char_fracs = [slot_x.get(k, _POSF.get(c.get("position"), 0.5)) for k, c in enumerate(characters)]
     subs = _subtitle_overlays(scene.get("narration", ""), w, h, assets_dir) if _flag("SUBTITLES", "false") else []
 
     Path(output_mp4).parent.mkdir(parents=True, exist_ok=True)
@@ -519,6 +529,12 @@ def render_scene(
                 ov, pos = _countdown_overlay(_fmt_mmss(secs), secs <= 60, w, h, assets_dir)
                 canvas.paste(ov, pos, ov)
 
+            if scene_objs:  # أغراض المشهد الكبيرة (تلاجة/تلفزيون...) على الأرض ورا الشخصيات
+                try:
+                    scene_objects.draw_objects(canvas, scene_objs, char_fracs, floor_y, target_h, i / fps, tint)
+                except Exception:  # noqa: BLE001  # ديكور: ما يوقفش الفيديو
+                    pass
+
             for ch_idx, ch in enumerate(characters):
                 emotion = ch.get("emotion", "neutral")
                 action = ch.get("action", "idle")
@@ -558,6 +574,13 @@ def render_scene(
                     dw = int(sprite.width * 1.05)
                     desk = seating.desk_prop(dw, dh)
                     canvas.paste(desk, (cx + sprite.width // 2 - dw // 2, cy + alpha_box[3] - dh + 3), desk)
+                if ch.get("prop") and ch.get("prop") != "none" and alpha_box and outfits.can_wear(ch.get("name") or "hero"):
+                    try:  # غرض الشخصية (تليفون/أكل...): فوق الشخصية وفوق المكتب
+                        geom = _prop_geom(str(assets_p), ch.get("name") or "hero")
+                        dt = (cy + alpha_box[3] - int(sprite.height * 0.235) + 3) if (sitting and wants_desk) else None
+                        props.draw_prop(canvas, sprite, cx, cy, ch, geom, i / fps, dt)
+                    except Exception:  # noqa: BLE001  # الغرض ديكور: ما يوقفش الفيديو
+                        pass
                 head_num = str(ch.get("head_number") or "").strip()
                 if head_num and not _is_zero_number(head_num):  # رقم فوق راس الشخصية (الصفر مخفي)
                     badge = _number_badge(head_num, max(22, int(target_h * 0.12)), str(assets_dir))
