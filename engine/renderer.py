@@ -22,7 +22,7 @@ try:
 except Exception:  # noqa: BLE001
     _HAS_ARABIC = False
 
-from engine import seating
+from engine import outfits, seating
 
 BG_MARGIN = 1.25  # الخلفية أكبر من الإطار بـ 25% لحركة الـ Parallax
 
@@ -60,15 +60,15 @@ def _load_background(path_str: str, res_w: int, res_h: int) -> Image.Image:
 
 
 @lru_cache(maxsize=64)
-def _load_sprite(path_str: str, target_h: int) -> Image.Image:
-    img = Image.open(path_str).convert("RGBA")
+def _load_sprite(path_str: str, target_h: int, outfit: str = "") -> Image.Image:
+    img = outfits.load_outfit_image(path_str, outfit)
     aspect = img.width / max(1, img.height)
     return img.resize((max(1, int(target_h * aspect)), target_h), Image.Resampling.BILINEAR)
 
 
 @lru_cache(maxsize=64)
-def _sit_sprite(path_str: str, target_h: int) -> Image.Image:
-    base = seating.make_sit_sprite(path_str)
+def _sit_sprite(path_str: str, target_h: int, outfit: str = "") -> Image.Image:
+    base = seating.make_sit_sprite(path_str, outfit)
     aspect = base.width / max(1, base.height)
     return base.resize((max(1, int(target_h * aspect)), target_h), Image.Resampling.BILINEAR)
 
@@ -85,18 +85,20 @@ def _placeholder_sprite(char_name: str, emotion: str, action: str, target_h: int
 
 def resolve_character_sprite(
     assets_dir: Path, char_name: str, emotion: str, action: str,
-    frame_idx: int, fps: int, target_h: int,
+    frame_idx: int, fps: int, target_h: int, outfit: str = "",
 ) -> Image.Image:
     """
     ترتيب البحث: walk_N.png ← <emotion>.png ← neutral.png ← مربع بديل.
     الصور بتتحمّل وتتحجّم مرة واحدة (cache) بدل كل فريم.
     """
     folder = assets_dir / "characters" / char_name
+    if not seating.is_humanoid(char_name):
+        outfit = ""  # الأزياء للبشر فقط
 
     if action == "sit" and seating.is_humanoid(char_name):
         for nm in (f"{emotion}.png", "neutral.png"):
             if (folder / nm).exists():
-                return _sit_sprite(str(folder / nm), target_h)
+                return _sit_sprite(str(folder / nm), target_h, outfit)
 
     if action in ("walk", "run"):
         # الأفضلية لصور الجري/المشي الجاهزة؛ لو ناقصة وفيه neutral.png بتتولّد تلقائياً (مرة واحدة) من engine/walk_frames
@@ -108,15 +110,15 @@ def resolve_character_sprite(
         for prefix in prefixes:
             p = folder / f"{prefix}_{step}.png"
             if p.exists():
-                return _load_sprite(str(p), target_h)
+                return _load_sprite(str(p), target_h, outfit)
 
     p = folder / f"{emotion}.png"
     if p.exists():
-        return _load_sprite(str(p), target_h)
+        return _load_sprite(str(p), target_h, outfit)
 
     p = folder / "neutral.png"
     if p.exists():
-        return _load_sprite(str(p), target_h)
+        return _load_sprite(str(p), target_h, outfit)
 
     return _placeholder_sprite(char_name, emotion, action, target_h)
 
@@ -529,7 +531,8 @@ def render_scene(
 
                 sitting = action == "sit" and seating.is_humanoid(ch.get("name", "hero"))
                 sprite = resolve_character_sprite(
-                    assets_p, ch.get("name", "hero"), emotion, sprite_action, i, fps, target_h
+                    assets_p, ch.get("name", "hero"), emotion, sprite_action, i, fps, target_h,
+                    ch.get("outfit") or "",
                 )
                 sprite = tinted(sprite)
                 cx, cy = compute_position(
