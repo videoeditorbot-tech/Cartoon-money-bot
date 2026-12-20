@@ -623,6 +623,92 @@ def finalize_scenes(scenes: list[dict], assets_dir: str | None = None, outline: 
     return scenes
 
 
+
+# ===================== تنويع أفكار القصص =====================
+_GENRES = [
+    "غموض وتحقيق (جريمة أو سرقة أو اختفاء)", "كوميديا مواقف ساخرة", "خيال علمي وتكنولوجيا",
+    "مغامرة ورحلة بحث عن كنز أو سر", "رعب خفيف مناسب للعائلة", "دراما عائلية مؤثرة",
+    "سباق مع الزمن وتحدّي", "فانتازيا وعوالم سحرية", "قصة مدرسة أو جامعة", "قصة شغل ومكتب وشركات",
+    "قصة حارة وجيران", "قصة سفر وغربة", "قصة بقاء على قيد الحياة", "قصة مسابقة أو لعبة خطيرة",
+    "قصة تاريخية بنكهة خيالية", "قصة حيوانات أو طبيعة", "قصة خدعة ونصب وكشف محتال",
+]
+_SETTINGS = [
+    "قرية ريفية على النيل", "مدينة مستقبلية", "جزيرة معزولة", "فندق ضخم غريب", "مدرسة داخلية قديمة",
+    "سوق شعبي قديم", "مستشفى ليلاً", "قطار طويل", "سفينة في عرض البحر", "صحراء ومنجم مهجور",
+    "مول تجاري بعد الإغلاق", "مصنع كبير", "برج سكني عالي", "مزرعة نائية", "متحف أثري", "ملعب أو نادٍ رياضي",
+    "مطعم مشهور", "محطة فضاء", "غابة كثيفة", "حي شعبي قديم",
+]
+_TWISTS = [
+    "اللي كنا فاكرينه الخصم طلع بيحمي البطل", "البطل نفسه هو سبب المشكلة من غير ما يعرف",
+    "الشخصية الطيبة طلعت هي المدبّرة", "اللغز كله كان اختبار أو تجربة مدبّرة",
+    "كل اللي حصل كان ممكن يتمنع بتفصيلة صغيرة اتجاهلناها", "الضحية هي اللي خططت لكل حاجة",
+    "الراوي أو شخصية مساعدة كانت بتخبّي الحقيقة", "الزمن أو الترتيب كان غير اللي افتكرناه",
+    "شخصين كنا فاكرينهم اتنين طلعوا واحد أو العكس", "النهاية بتقلب معنى أول مشهد في القصة",
+    "الحل كان بسيط وقدام عينينا طول الوقت", "التضحية الصغيرة اللي في الأول هي مفتاح الحل",
+]
+_HEROES = [
+    "طفل فضولي", "عجوز حكيم", "موظف بسيط", "طالب مجتهد", "ست شاطرة مغامرة", "سواق", "عالم مجنون",
+    "لاعب رياضي", "طباخ", "صحفي", "جار فضولي", "حارس أمن", "فنان أو موسيقي", "مبتدئ في أول يوم شغل",
+]
+_HISTORY_MAX = 25
+
+
+def _history_path() -> str:
+    return os.environ.get("OUTLINE_HISTORY", os.path.join(os.environ.get("ASSETS_DIR", "assets"), "outline_history.json"))
+
+
+def _load_history() -> list[dict]:
+    try:
+        with open(_history_path(), encoding="utf-8") as f:
+            h = json.load(f)
+        return h if isinstance(h, list) else []
+    except Exception:
+        return []
+
+
+def _save_history(outline: dict, seed: dict) -> None:
+    try:
+        h = _load_history()
+        h.append({
+            "title": outline.get("title", ""), "logline": outline.get("logline", ""),
+            "twist": outline.get("twist", ""), "setting": outline.get("setting", ""),
+            "genre": seed.get("genre", ""), "place": seed.get("place", ""),
+            "twist_type": seed.get("twist_type", ""), "hero": seed.get("hero", ""),
+        })
+        os.makedirs(os.path.dirname(_history_path()) or ".", exist_ok=True)
+        with open(_history_path(), "w", encoding="utf-8") as f:
+            json.dump(h[-_HISTORY_MAX:], f, ensure_ascii=False, indent=1)
+    except Exception:
+        pass
+
+
+def _pick_fresh(pool: list[str], used: list[str]) -> str:
+    import random
+    fresh = [x for x in pool if x not in used[-8:]]
+    return random.choice(fresh or pool)
+
+
+def build_variety_block() -> tuple[str, dict]:
+    """يرجّع (نص يتضاف للبرومبت، seed) — اتجاه عشوائي مختلف عن آخر القصص + قائمة ممنوعات."""
+    h = _load_history()
+    seed = {
+        "genre": _pick_fresh(_GENRES, [x.get("genre", "") for x in h]),
+        "place": _pick_fresh(_SETTINGS, [x.get("place", "") for x in h]),
+        "twist_type": _pick_fresh(_TWISTS, [x.get("twist_type", "") for x in h]),
+        "hero": _pick_fresh(_HEROES, [x.get("hero", "") for x in h]),
+    }
+    block = (
+        "\n== اتجاه التنويع (إلزامي) ==\n"
+        f"النوع: {seed['genre']}\nالمكان المقترح: {seed['place']}\n"
+        f"نوع المفاجأة: {seed['twist_type']}\nنوع البطل: {seed['hero']}\n"
+        "اتبع الاتجاه ده في بناء القصة مع الحفاظ على فكرة القصة الأساسية، وطبّقه بشكل مبتكر مش نمطي.\n"
+    )
+    if h:
+        block += "\nقصص اتعملت قبل كده — ممنوع تشبهها في الفكرة أو المفاجأة أو البداية أو أسماء الشخصيات:\n"
+        block += "\n".join(f"- {x.get('title','')}: {x.get('logline','')} | المفاجأة: {x.get('twist','')}" for x in h[-10:]) + "\n"
+    return block, seed
+
+
 def _dialect_rule() -> str:
     return (
         "اللهجة: الـ narration والـ on_screen_text بنفس اللهجة بالظبط، عامية مصرية بسيطة (بدون خلط مع فصحى ثقيلة)."
@@ -655,6 +741,7 @@ def generate_outline(
         if head_numbers_enabled(topic)
         else "7. لا تستخدم أرقاماً فوق رؤوس الشخصيات (اترك number فاضياً)."
     )
+    variety_block, variety_seed = build_variety_block()
     system_instruction = f"""
 أنت كاتب قصص محترف لحلقات كرتون طويلة بأسلوب الحكايات المشوّقة. مهمتك كتابة "خطة قصة" كاملة قبل كتابة المشاهد.
 
@@ -673,6 +760,7 @@ def generate_outline(
 """
     prompt = f"""
 فكرة القصة: {topic}
+{variety_block}
 عدد الأجزاء: {total_parts} (كل جزء حوالي {scenes_per_part} مشهد، المشهد 5–10 ثواني).
 اكتب الخطة الكاملة. تأكد إن أحداث كل جزء بتكمّل اللي قبله وبتمهّد لللي بعده، وإن آخر جزء بيقفل القصة بنهاية مرضية.
 """
@@ -683,7 +771,7 @@ def generate_outline(
             system_instruction=system_instruction,
             response_mime_type="application/json",
             response_schema=get_outline_schema(),
-            temperature=0.9,
+            temperature=1.0,
             **_thinking_off(model_name),
         ),
     )
@@ -696,6 +784,7 @@ def generate_outline(
     data["titles"] = [short_title(x) for x in (data.get("titles") or []) if x][:3] or [data["title"]]
     words = (data.get("thumbnail_text") or "").split()
     data["thumbnail_text"] = " ".join(words[:3])[:24]
+    _save_history(data, variety_seed)
     return data
 
 
