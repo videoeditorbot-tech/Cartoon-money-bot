@@ -10,10 +10,12 @@
 - mic      : ميكروفون عند البق
 """
 import math
+import os
 import re
 from functools import lru_cache
+from pathlib import Path
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 
 OUT = (38, 30, 44, 255)
 S = 4  # supersampling
@@ -413,6 +415,123 @@ def _dumbbell(d, W, H):
         d.rounded_rectangle([W * x0, H * (0.12 + h), W * (x0 + 0.1), H * (0.88 - h)], int(W * 0.02), fill=(60, 64, 78, 255), outline=OUT, width=S)
 
 
+# ---------------------------------------------------------------- لوجو القناة (Fruits Stories) على الفلوس
+_ASSET_DIRS = [os.environ.get("ASSETS_DIR", "assets"), "assets", str(Path(__file__).resolve().parent.parent / "assets")]
+CHANNEL_NAME = "FRUITS STORIES"
+
+
+@lru_cache(maxsize=16)
+def _font(size: int) -> ImageFont.FreeTypeFont:
+    for base in _ASSET_DIRS:
+        d = Path(base) / "fonts"
+        for f in (sorted(d.glob("*.ttf")) + sorted(d.glob("*.otf"))) if d.exists() else []:
+            try:
+                return ImageFont.truetype(str(f), size)
+            except Exception:  # noqa: BLE001
+                pass
+    for f in ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf"):
+        try:
+            return ImageFont.truetype(f, size)
+        except Exception:  # noqa: BLE001
+            pass
+    return ImageFont.load_default(size)
+
+
+@lru_cache(maxsize=8)
+def _logo_file() -> str | None:
+    """لوجو القناة: حط صورتك في assets/logo.png (PNG شفاف أفضل) وهتظهر على كل الفلوس والسبائك تلقائيًا."""
+    for base in _ASSET_DIRS:
+        for nm in ("logo.png", "logo.webp", "logo.jpg", "channel_logo.png"):
+            p = Path(base) / nm
+            if p.exists():
+                return str(p)
+    return None
+
+
+@lru_cache(maxsize=32)
+def logo_image(size: int) -> Image.Image:
+    """لوجو دايري بحجم size×size: صورة القناة لو موجودة، وإلا لوجو فواكه مرسوم (تفاحة + برتقالة)."""
+    size = max(8, int(size))
+    f = _logo_file()
+    if f:
+        try:
+            im = Image.open(f).convert("RGBA")
+            im.thumbnail((size, size), Image.Resampling.LANCZOS)
+            out = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+            out.alpha_composite(im, ((size - im.width) // 2, (size - im.height) // 2))
+            return out
+        except Exception:  # noqa: BLE001
+            pass
+    k = 4
+    big = Image.new("RGBA", (size * k, size * k), (0, 0, 0, 0))
+    d = ImageDraw.Draw(big)
+    W = size * k
+    lw = max(k, int(W * 0.035))
+    d.ellipse([0, 0, W - 1, W - 1], fill=(255, 236, 160, 255), outline=OUT, width=lw)
+    d.ellipse([W * 0.5, W * 0.38, W * 0.88, W * 0.76], fill=(250, 150, 40, 255), outline=OUT, width=lw)   # برتقالة
+    d.arc([W * 0.56, W * 0.44, W * 0.8, W * 0.66], 200, 300, fill=(255, 210, 120, 255), width=lw)
+    d.ellipse([W * 0.12, W * 0.3, W * 0.64, W * 0.86], fill=(214, 44, 52, 255), outline=OUT, width=lw)     # تفاحة
+    d.ellipse([W * 0.2, W * 0.4, W * 0.3, W * 0.52], fill=(244, 130, 130, 255))
+    d.line([(W * 0.38, W * 0.34), (W * 0.42, W * 0.16)], fill=(90, 56, 34, 255), width=lw)
+    d.ellipse([W * 0.42, W * 0.12, W * 0.68, W * 0.28], fill=(90, 180, 80, 255), outline=OUT, width=max(k, lw // 2))
+    return big.resize((size, size), Image.Resampling.LANCZOS)
+
+
+def _text_c(d, xy, txt, size, fill, anchor="mm", stroke=0, stroke_fill=OUT):
+    d.text(xy, txt, font=_font(int(size)), fill=fill, anchor=anchor, stroke_width=stroke, stroke_fill=stroke_fill)
+
+
+_BILL_COLORS = {  # لون الورقة، لون الإطار الفاتح، لون الرقم
+    10: ((196, 98, 82), (232, 150, 132), (255, 238, 226)),
+    20: ((84, 140, 190), (140, 190, 226), (232, 244, 255)),
+    50: ((150, 106, 184), (190, 156, 220), (246, 236, 255)),
+    100: ((88, 164, 104), (146, 204, 156), (236, 255, 238)),
+    200: ((222, 150, 62), (244, 192, 118), (255, 246, 226)),
+}
+
+
+def _make_bill(value: int):
+    base, light, ink = _BILL_COLORS[value]
+
+    def draw(d, W, H):
+        lw = _lw(H)
+        d.rounded_rectangle([0, 0, W - 1, H - 1], int(H * 0.08), fill=base + (255,), outline=OUT, width=lw)
+        d.rounded_rectangle([W * 0.03, H * 0.07, W * 0.97, H * 0.93], int(H * 0.06), outline=light + (255,), width=max(S, lw // 2))
+        for k in range(6):  # خطوط زخرفة (guilloche)
+            r = H * (0.22 + k * 0.07)
+            d.ellipse([W * 0.3 - r, H * 0.5 - r, W * 0.3 + r, H * 0.5 + r], outline=light + (150,), width=1)
+        d.ellipse([W * 0.62, H * 0.1, W * 0.62 + H * 0.8, H * 0.9], outline=light + (140,), width=1)
+        _text_c(d, (W * 0.5, H * 0.13), CHANNEL_NAME, H * 0.11, ink + (255,))
+        _text_c(d, (W * 0.74, H * 0.52), str(value), H * (0.46 if value < 100 else 0.4), ink + (255,), stroke=max(1, S // 2))
+        _text_c(d, (W * 0.075, H * 0.2), str(value), H * 0.14, ink + (255,))
+        _text_c(d, (W * 0.925, H * 0.84), str(value), H * 0.14, ink + (255,))
+        _text_c(d, (W * 0.3, H * 0.87), "FS", H * 0.11, ink + (230,))
+
+    def post(img):
+        W, H = img.size
+        r = int(H * 0.56)
+        lg = logo_image(r)
+        img.alpha_composite(lg, (int(W * 0.3 - r / 2), int(H * 0.5 - r / 2)))
+
+    return draw, post
+
+
+def _gold_bar(d, W, H):
+    lw = _lw(H)
+    top = H * 0.34
+    d.polygon([(W * 0.18, 0), (W * 0.98, 0), (W * 0.86, top), (W * 0.0, top)], fill=(255, 230, 130, 255), outline=OUT)        # الوش العلوي
+    d.polygon([(W * 0.98, 0), (W * 0.98, H * 0.66), (W * 0.86, H * 0.98), (W * 0.86, top)], fill=(176, 126, 30, 255), outline=OUT)  # الجنب
+    d.rectangle([0, top, W * 0.86, H * 0.98], fill=(240, 188, 52, 255), outline=OUT, width=lw)                                  # الواجهة
+    d.rectangle([W * 0.04, top + H * 0.05, W * 0.82, H * 0.93], outline=(255, 226, 120, 255), width=max(1, lw // 2))
+    d.polygon([(W * 0.06, top + H * 0.04), (W * 0.2, top + H * 0.04), (W * 0.1, H * 0.92), (W * 0.0, H * 0.92)], fill=(255, 244, 190, 120))  # لمعة
+    _text_c(d, (W * 0.43, top + H * 0.2), CHANNEL_NAME, H * 0.15, (150, 100, 20, 255))
+    _text_c(d, (W * 0.43, top + H * 0.43), "GOLD 999.9", H * 0.14, (150, 100, 20, 255))
+    d.line([(W * 0.0, top), (W * 0.18, 0)], fill=OUT, width=lw)
+
+
+
+_BILLS = {v: _make_bill(v) for v in _BILL_COLORS}
+
 # الاسم: (وصف عربي للـ AI، النوع، الارتفاع كنسبة من طول الشخصية، العرض/الارتفاع، دالة الرسم، نقطة الإمساك (x,y) داخل الغرض)
 PROPS: dict[str, dict] = {
     "phone": {"hint": "تليفون محمول (مكالمة، رسالة، تصفح)", "mode": "ear", "h": 0.13, "ar": 0.55, "draw": _phone, "grip": (0.5, 0.8)},
@@ -458,11 +577,17 @@ PROPS: dict[str, dict] = {
     "bucket": {"hint": "جردل مياه (تنضيف، غسيل)", "mode": "carry", "h": 0.12, "ar": 0.95, "draw": _bucket, "grip": (0.5, 0.05)},
     "remote": {"hint": "ريموت تلفزيون (فرجة)", "mode": "hold", "h": 0.12, "ar": 0.3, "draw": _remote, "grip": (0.5, 0.6)},
     "dumbbell": {"hint": "دمبل (رياضة، جيم)", "mode": "hold", "h": 0.07, "ar": 2.2, "draw": _dumbbell, "grip": (0.5, 0.5)},
+    "gold_bar": {"hint": "سبيكة دهب عليها اسم قناة Fruits Stories (ثروة، كنز، دهب)", "mode": "both", "h": 0.16, "ar": 1.9, "draw": _gold_bar, "grip": (0.5, 0.85)},
+    "bill_10": {"hint": "ورقة فلوس فئة 10 عليها لوجو Fruits Stories", "mode": "both", "h": 0.2, "ar": 2.2, "draw": _BILLS[10][0], "post": _BILLS[10][1], "grip": (0.5, 0.85)},
+    "bill_20": {"hint": "ورقة فلوس فئة 20 عليها لوجو Fruits Stories", "mode": "both", "h": 0.2, "ar": 2.2, "draw": _BILLS[20][0], "post": _BILLS[20][1], "grip": (0.5, 0.85)},
+    "bill_50": {"hint": "ورقة فلوس فئة 50 عليها لوجو Fruits Stories", "mode": "both", "h": 0.2, "ar": 2.2, "draw": _BILLS[50][0], "post": _BILLS[50][1], "grip": (0.5, 0.85)},
+    "bill_100": {"hint": "ورقة فلوس فئة 100 عليها لوجو Fruits Stories", "mode": "both", "h": 0.2, "ar": 2.2, "draw": _BILLS[100][0], "post": _BILLS[100][1], "grip": (0.5, 0.85)},
+    "bill_200": {"hint": "ورقة فلوس فئة 200 عليها لوجو Fruits Stories", "mode": "both", "h": 0.2, "ar": 2.2, "draw": _BILLS[200][0], "post": _BILLS[200][1], "grip": (0.5, 0.85)},
 }
 PROP_NAMES = ["none"] + list(PROPS)
 PROP_HINTS = {k: v["hint"] for k, v in PROPS.items()}
 # بتتحط على المكتب لو الشخصية قاعدة ورا مكتب
-_DESK_OK = {"plate", "tray", "donut", "hotdog", "popcorn", "soda", "watermelon", "clipboard", "envelope", "teddy", "treasure_chest", "trophy", "magnifier", "pizza", "burger", "coffee", "bottle", "ice_cream", "apple", "cake", "book", "newspaper", "laptop", "camera", "gift", "money", "key"}
+_DESK_OK = {"gold_bar", "bill_10", "bill_20", "bill_50", "bill_100", "bill_200", "plate", "tray", "donut", "hotdog", "popcorn", "soda", "watermelon", "clipboard", "envelope", "teddy", "treasure_chest", "trophy", "magnifier", "pizza", "burger", "coffee", "bottle", "ice_cream", "apple", "cake", "book", "newspaper", "laptop", "camera", "gift", "money", "key"}
 
 
 @lru_cache(maxsize=96)
@@ -472,6 +597,8 @@ def prop_image(name: str, height: int) -> Image.Image:
     w = max(6, int(h * spec["ar"]))
     big = Image.new("RGBA", (w * S, h * S), (0, 0, 0, 0))
     spec["draw"](ImageDraw.Draw(big), w * S, h * S)
+    if spec.get("post"):  # مثلاً لصق لوجو القناة على الورقة
+        spec["post"](big)
     return big.resize((w, h), Image.Resampling.LANCZOS)
 
 
@@ -660,6 +787,12 @@ def draw_prop(canvas: Image.Image, sprite: Image.Image, cx: int, cy: int, ch: di
 
 # ---------------------------------------------------------------- استنتاج الأغراض من التعليق (لو Gemini نسي يكتبها)
 _KEYWORDS: list[tuple[str, str]] = [
+    ("gold_bar", r"سبيكة|سبائك|ذهب|دهب|الدهب|الذهب"),
+    ("bill_200", r"(?:200|٢٠٠|مئتين|ميتين)\s*(?:جنيه|دولار|ورقة|ورق)"),
+    ("bill_100", r"(?:100|١٠٠|مية|مائة)\s*(?:جنيه|دولار|ورقة|ورق)"),
+    ("bill_50", r"(?:50|٥٠|خمسين)\s*(?:جنيه|دولار|ورقة|ورق)"),
+    ("bill_20", r"(?:20|٢٠|عشرين)\s*(?:جنيه|دولار|ورقة|ورق)"),
+    ("bill_10", r"(?:10|١٠|عشرة)\s*(?:جنيه|دولار|ورقة|ورق)"),
     ("plate", r"طبق|الأطباق|الاطباق|وجبة|سفرة"),
     ("tray", r"صينية|جارسون|ضيافة"),
     ("frying_pan", r"طاسة|مقلاة|بيطبخ|يطبخ|بيقلي"),
