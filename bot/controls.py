@@ -40,6 +40,14 @@ RESUME_KB = InlineKeyboardMarkup([[InlineKeyboardButton("▶️ استئناف",
 JOB_STATE = Path("temp") / "job_state.json"
 
 
+async def safe_answer(q, *args, **kwargs) -> None:
+    """q.answer من غير ما يوقف الـ handler لو الضغطة قديمة (Query is too old بعد restart)."""
+    try:
+        await q.answer(*args, **kwargs)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def save_job_state(chat_id: int, topic: str, kwargs: dict, auto_resumes: int | None = None) -> None:
     """auto_resumes: عدد مرات الاستكمال التلقائي بعد restart (None = احتفظ بالقديم لو ده استكمال، وصفّره لو حلقة جديدة)."""
     try:
@@ -271,11 +279,11 @@ class JobManager:
     async def on_pause_button(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         q = update.callback_query
         if not is_admin(update):
-            await q.answer("مش مسموحلك توقف الفيديو", show_alert=True)
+            await safe_answer(q, "مش مسموحلك توقف الفيديو", show_alert=True)
             return
         resuming = q.data == "resume_job"
         ok = self.resume() if resuming else self.pause()
-        await q.answer(("▶️ تم الاستئناف" if resuming else "⏸ هيقف عند أقرب نقطة") if ok else "مفيش فيديو شغال")
+        await safe_answer(q, ("▶️ تم الاستئناف" if resuming else "⏸ هيقف عند أقرب نقطة") if ok else "مفيش فيديو شغال")
         try:  # بدّل الزر فوراً بين إيقاف مؤقت / استئناف
             await q.edit_message_reply_markup(reply_markup=self._kb())
         except Exception:  # noqa: BLE001
@@ -297,9 +305,9 @@ class JobManager:
     async def on_stop_button(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         q = update.callback_query
         if not is_admin(update):
-            await q.answer("مش مسموحلك توقف الفيديو", show_alert=True)
+            await safe_answer(q, "مش مسموحلك توقف الفيديو", show_alert=True)
             return
-        await q.answer("جاري الإيقاف..." if self.stop() else "مفيش فيديو شغال")
+        await safe_answer(q, "جاري الإيقاف..." if self.stop() else "مفيش فيديو شغال")
 
     async def on_stop_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not is_admin(update):
