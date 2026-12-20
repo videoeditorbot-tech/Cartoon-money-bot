@@ -49,7 +49,7 @@ def compress_video(src: str, limit_mb: float = LIMIT_MB, target_mb: float = TARG
         h = _pick_height(src_h, vb)
         vf = ["-vf", f"scale=-2:{h}"] if h < src_h else []
         cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", str(p), *vf,
-               "-c:v", "libx264", "-preset", PRESET, "-pix_fmt", "yuv420p",
+               "-threads", "1", "-c:v", "libx264", "-preset", PRESET, "-pix_fmt", "yuv420p",
                "-b:v", f"{int(vb)}k", "-maxrate", f"{int(vb * 1.3)}k", "-bufsize", f"{int(vb * 2)}k",
                "-c:a", "aac", "-b:a", f"{AUDIO_KBPS}k", "-ac", "1",
                "-movflags", "+faststart", str(tmp)]
