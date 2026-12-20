@@ -38,6 +38,7 @@ RESUME_KB = InlineKeyboardMarkup([[InlineKeyboardButton("▶️ استئناف",
 
 # ---- حالة الحلقة الجارية: بتتحفظ عشان /continue يكمّل بعد أي restart أو drop للسيرفر ----
 from engine.tg_stream import reply_media
+from engine.compress import compress_video
 
 JOB_STATE = Path("temp") / "job_state.json"
 
@@ -239,6 +240,21 @@ class JobManager:
                     sent += 1
                 except Exception as e:  # noqa: BLE001
                     await update.effective_message.reply_text(f"⚠️ تعذّر إرسال الجزء {n}: {str(e)[:150]}")
+            if len(parts) > 1 and not (small and small.exists()):
+                # النسخة المضغوطة ما اتعملتش في الـ pipeline: جرّب تعملها هنا، ولو فشلت قول السبب صراحة
+                final_p = Path(result["final_video_path"])
+                if final_p.exists():
+                    small = final_p.with_name(final_p.stem + "_small.mp4")
+                    try:
+                        await update.effective_message.reply_text("🗜️ بعمل النسخة الكاملة المضغوطة...")
+                        await asyncio.get_running_loop().run_in_executor(
+                            None, lambda: compress_video(str(final_p), dest=str(small)))
+                    except Exception as e:  # noqa: BLE001
+                        small.unlink(missing_ok=True)
+                        small = None
+                        await update.effective_message.reply_text(f"⚠️ فشل عمل النسخة المضغوطة: {str(e)[:300]}")
+                else:
+                    await update.effective_message.reply_text("⚠️ الفيديو الأصلي مش موجود على السيرفر، مقدرتش أعمل نسخة مضغوطة.")
             if small and small.exists():  # نسخة كاملة مضغوطة بجانب الأجزاء
                 try:
                     fid = rec_id if result.get("vault_matches_small") else None
