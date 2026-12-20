@@ -14,7 +14,7 @@ from typing import Callable, Awaitable
 from engine.assets_manager import ensure_scene_assets
 from engine.script_gen import (discover_models, head_numbers_enabled, pick_thumbnail_scene, short_title, finalize_scenes, generate_outline, normalize_outfits, generate_story_part, model_chain,
                                classify_gemini_error)
-from engine.voice_and_concat import edge_is_dead, generate_narration, concat_scene_videos, split_for_telegram
+from engine.voice_and_concat import edge_is_dead, generate_narration, concat_scene_videos, split_for_telegram, TELEGRAM_SAFE_MB
 from engine.renderer import render_scene, render_thumbnail
 from engine.compress import compress_video, LIMIT_MB
 from storage.telegram_vault import TelegramVaultManager
@@ -159,6 +159,35 @@ async def run_cartoon_episode_pipeline(
                 await notify(f"✅ بعد الضغط: {Path(path).stat().st_size / 1048576:.1f}MB")
         except Exception as e:  # noqa: BLE001  فشل الضغط ما يوقفش الإنتاج (التقسيم هيشتغل بعده)
             await notify(f"⚠️ تعذّر ضغط الفيديو: {str(e)[:120]}")
+
+    async def prepare_delivery(final_path: str) -> tuple[list[str], str | None, str]:
+        """يجهّز الإرسال من غير ما يلمس الأصلي:
+        - ≤ حد تليجرام: يتبعت الأصلي كما هو (جزء واحد).
+        - أكبر: الأصلي يتقسّم لأجزاء + نسخة كاملة مضغوطة (small) تتبعت معاهم.
+        يرجّع (الأجزاء، مسار النسخة المضغوطة أو None، الملف اللي هيتخزّن في المخزن ≤ حد التحميل)."""
+        fp = Path(final_path)
+        for old in fp.parent.glob(f"{fp.stem}_part*.mp4"):  # أجزاء قديمة من نسخة سابقة
+            old.unlink(missing_ok=True)
+        size = fp.stat().st_size
+        small_p = fp.with_name(fp.stem + "_small.mp4")
+        small: str | None = None
+        vault_src = str(fp)
+        if size > LIMIT_MB * 1024 * 1024:
+            try:
+                if not (small_p.exists() and small_p.stat().st_size > 0 and small_p.stat().st_mtime >= fp.stat().st_mtime):
+                    await notify(f"🗜️ الفيديو {size / 1048576:.0f}MB — بعمل نسخة كاملة مضغوطة (أقل من {LIMIT_MB:.0f}MB)...")
+                    await run_blocking(compress_video, src=str(fp), dest=str(small_p))
+                vault_src = str(small_p)
+                if size > TELEGRAM_SAFE_MB * 1024 * 1024:
+                    small = str(small_p)  # هتتبعت مع الأجزاء
+            except Exception as e:  # noqa: BLE001
+                small_p.unlink(missing_ok=True)
+                await notify(f"⚠️ تعذّر عمل النسخة المضغوطة: {str(e)[:120]}")
+        parts: list[str] = await run_blocking(split_for_telegram, video_path=str(fp))
+        if len(parts) > 1:
+            await notify(f"✂️ الفيديو {size / 1048576:.0f}MB أكبر من حد تليجرام: اتقسّم لـ {len(parts)} أجزاء بالجودة الأصلية" +
+                         (" + نسخة كاملة مضغوطة." if small else "."))
+        return parts, small, vault_src
 
     async def gemini_retry(label: str, func, **kwargs):
         """يشغّل دالة Gemini: 404 → يكتشف الموديلات المتاحة فعلاً على المفتاح ويشيل الميّت؛ 503/429 → يبدّل موديل وينتظر تصاعدياً."""
@@ -325,15 +354,11 @@ async def run_cartoon_episode_pipeline(
             await notify("♻️ الفيديو النهائي كان جاهز قبل التوقف، بكمّل من مرحلة الإرسال.")
             final_video_path = final_info["path"]
             final_parts = list(final_info["parts"])
-            # فيديو اتعمل قبل كده وكبير؟ اضغطه وأعد التقسيم لو لسه محتاج
+            small_path = None
+            vault_src = final_video_path
             if Path(final_video_path).exists():
-                await compress_if_big(final_video_path)
-                # أعد التقسيم دايماً بالحد الحالي (أجزاء قديمة صغيرة من نسخة سابقة ما تتستخدمش تاني)
-                for old_part in list(final_parts) + [str(x) for x in Path(final_video_path).parent.glob(f"{Path(final_video_path).stem}_part*.mp4")]:
-                    if old_part != final_video_path:
-                        Path(old_part).unlink(missing_ok=True)
-                final_parts = await run_blocking(split_for_telegram, video_path=final_video_path)
-                progress["final"] = {"path": final_video_path, "parts": list(final_parts)}
+                final_parts, small_path, vault_src = await prepare_delivery(final_video_path)
+                progress["final"] = {"path": final_video_path, "parts": list(final_parts), "small": small_path}
                 save_progress()
         else:
             # ---------- 2. المشاهد: صوت ∥ رسم ∥ رفع بشكل متداخل ----------
@@ -471,33 +496,24 @@ async def run_cartoon_episode_pipeline(
             progress["final"] = {"path": final_video_path, "parts": [final_video_path]}
             save_progress()
 
-            await compress_if_big(final_video_path)
-            # تليجرام (للبوتات) بيسمح بـ 50MB بس: لو الفيديو أكبر بيتقسّم لأجزاء متتابعة
-            final_parts: list[str] = await run_blocking(split_for_telegram, video_path=final_video_path)
-            if len(final_parts) > 1:
-                await notify(f"✂️ الفيديو أكبر من حد تليجرام، اتقسّم لـ {len(final_parts)} أجزاء.")
-            progress["final"] = {"path": final_video_path, "parts": list(final_parts)}
+            final_parts, small_path, vault_src = await prepare_delivery(final_video_path)
+            progress["final"] = {"path": final_video_path, "parts": list(final_parts), "small": small_path}
             save_progress()
 
         vault_records: list[dict] = []
         if vault:
             await notify("☁️ جاري رفع الفيديو النهائي إلى مخزن تليجرام...")
-            for n, part in enumerate(final_parts, start=1):
-                suffix = f"_part{n:02d}" if len(final_parts) > 1 else ""
-                try:
-                    _key = f"final_{story_title[:30]}{suffix}"
-                    _old = vault.index.get(_key)
-                    if resume and _old and _old.get("file_id"):  # اترفع قبل الـ restart: استخدمه ومترفعوش تاني
-                        vault_records.append(_old)
-                        continue
+            try:
+                _key = f"final_{story_title[:30]}"
+                _old = vault.index.get(_key)
+                if resume and _old and _old.get("file_id"):  # اترفع قبل الـ restart: ما نرفعوش تاني
+                    vault_records.append(_old)
+                else:
                     vault_records.append(await vault.upload_file(
-                        key_name=_key,
-                        file_path=part,
-                        caption=f"🎬 {story_title}{f' (جزء {n}/{len(final_parts)})' if suffix else ''}\nعدد المشاهد: {total_scenes}",
-                        delete_local_after=False,
-                    ))
-                except Exception as e:  # noqa: BLE001
-                    await notify(f"⚠️ تعذّر رفع الجزء {n} للمخزن: {str(e)[:120]}")
+                        key_name=_key, file_path=vault_src,
+                        caption=f"🎬 {story_title}\nعدد المشاهد: {total_scenes}", delete_local_after=False))
+            except Exception as e:  # noqa: BLE001
+                await notify(f"⚠️ تعذّر رفع الفيديو للمخزن: {str(e)[:120]}")
 
         # صورة مصغّرة + عناوين مقترحة (نصايح يوتيوب: عنوان قصير، صورة بكلمة كبيرة واضحة)
         thumb_path = ""
@@ -521,6 +537,9 @@ async def run_cartoon_episode_pipeline(
             "total_scenes": total_scenes,
             "final_video_path": final_video_path,
             "final_parts": final_parts,
+            "small_path": small_path,
+            "vault_matches_final": bool(vault_records) and vault_src == final_video_path and len(final_parts) == 1,
+            "vault_matches_small": bool(vault_records) and bool(small_path) and vault_src == small_path,
             "vault_record": vault_records[0] if vault_records else None,
             "vault_records": vault_records,
             "elapsed_sec": int(time.monotonic() - started),
