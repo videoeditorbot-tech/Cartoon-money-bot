@@ -5,7 +5,7 @@ from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandl
 
 from telegram.ext import CallbackQueryHandler
 
-from bot.controls import RECOVER_KB, ChatShim, save_job_state, SENDLAST_KB, JobManager, is_admin, load_job_state, register
+from bot.controls import RECOVER_KB, ChatShim, save_job_state, SENDLAST_KB, JobManager, is_admin, load_job_state, mark_job_phase, register
 from storage.telegram_vault import TelegramVaultManager
 
 jobs = JobManager()
@@ -176,6 +176,7 @@ async def sendlast_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                 else:
                     await update.effective_message.reply_document(f, caption=cap,
                                                         read_timeout=300, write_timeout=300, connect_timeout=30)
+        mark_job_phase("sent")
         await msg.edit_text(f"✅ اتبعت {len(to_send)} ملف. الملفات لسه على السيرفر لحد ما تبدأ حلقة جديدة.")
     except Exception as e:  # noqa: BLE001
         await msg.edit_text(f"❌ فشل: {str(e)[:250]}")
@@ -203,6 +204,19 @@ async def on_startup(app: Application) -> None:
     if not st:
         return
     chat_id = st["chat_id"]
+    if st.get("phase") == "sent":  # الفيديو اتبعت قبل كده: مفيش حاجة تتكمّل
+        return
+    if st.get("phase") == "uploading":  # الحلقة نفسها خلصت والسيرفر وقع وقت الإرسال (غالباً الرامات): ما نعيدش الإنتاج في لفة
+        try:
+            await app.bot.send_message(
+                chat_id,
+                f"♻️ السيرفر وقع وقت إرسال الفيديو (الحلقة نفسها خلصت): {st['topic'][:80]}\n"
+                "اضغط 📤 ابعت الفيديو المجمع لو عايزه يتبعت تاني. لو الوقوع اتكرر زوّد الرامات من Adjust resources.",
+                reply_markup=RECOVER_KB,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        return
     auto = os.environ.get("AUTO_RESUME", "true").strip().lower() not in ("0", "false", "off", "no")
     n = int(st.get("auto_resumes", 0)) + 1
     limit = int(os.environ.get("AUTO_RESUME_RESTARTS", "30"))
