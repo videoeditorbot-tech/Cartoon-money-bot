@@ -7,6 +7,7 @@ from telegram.ext import CallbackQueryHandler
 
 from bot.controls import RECOVER_KB, ChatShim, save_job_state, SENDLAST_KB, JobManager, is_admin, load_job_state, mark_job_phase, register
 from storage.telegram_vault import TelegramVaultManager
+from engine.tg_stream import reply_media
 
 jobs = JobManager()
 
@@ -142,6 +143,19 @@ async def sendlast_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     parts = sorted(ep.glob("final_episode_part*.mp4"))
     scenes = sorted(ep.glob("scene_*.mp4"))
     try:
+        if not final.exists() and parts:  # فيه أجزاء بس من غير الأصلي: ادمجها بدون فقد جودة وأعد التقسيم بالحد الحالي
+            await msg.edit_text(f"🧩 لقيت {len(parts)} جزء قديم — بدمجهم في فيديو واحد...")
+            lst = ep / "parts_list.txt"
+            lst.write_text("".join(f"file '{x.resolve()}'\n" for x in parts), encoding="utf-8")
+            import subprocess
+            r = await loop.run_in_executor(None, lambda: subprocess.run(
+                ["ffmpeg", "-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", str(lst), "-c", "copy", str(final)],
+                capture_output=True, text=True))
+            lst.unlink(missing_ok=True)
+            if r.returncode != 0 or not final.exists():
+                final.unlink(missing_ok=True)
+                raise RuntimeError(f"فشل دمج الأجزاء: {r.stderr[-150:]}")
+            parts = []
         if not final.exists() and not parts:
             if not scenes:  # آخر محاولة: أي mp4 كبير في temp مش مشهد
                 others = [p for p in Path("temp").rglob("*.mp4") if not p.name.startswith("scene_") and ".part" not in p.name]
@@ -169,13 +183,8 @@ async def sendlast_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         for n, path in enumerate(to_send, start=1):
             cap = title + (f" — جزء {n}/{len(to_send)}" if len(to_send) > 1 else "")
             await msg.edit_text(f"📤 جاري إرسال {n}/{len(to_send)} ({Path(path).stat().st_size / 1048576:.1f}MB)...")
-            with open(path, "rb") as f:
-                if len(to_send) == 1:
-                    await update.effective_message.reply_video(f, caption=cap, supports_streaming=True,
-                                                     read_timeout=300, write_timeout=300, connect_timeout=30)
-                else:
-                    await update.effective_message.reply_document(f, caption=cap,
-                                                        read_timeout=300, write_timeout=300, connect_timeout=30)
+            await reply_media(update.effective_message, file_id=None, path=path,
+                              kind="video" if len(to_send) == 1 else "document", caption=cap)
         mark_job_phase("sent")
         await msg.edit_text(f"✅ اتبعت {len(to_send)} ملف. الملفات لسه على السيرفر لحد ما تبدأ حلقة جديدة.")
     except Exception as e:  # noqa: BLE001
