@@ -28,12 +28,16 @@ def _pick_height(src_h: int, vb_kbps: float) -> int:
     return 240 if src_h > 240 else src_h
 
 
-def compress_video(src: str, limit_mb: float = LIMIT_MB, target_mb: float = TARGET_MB) -> str:
+def compress_video(src: str, limit_mb: float = LIMIT_MB, target_mb: float = TARGET_MB, dest: str | None = None) -> str:
     """
     لو الفيديو أكبر من limit_mb بيتضغط (في نفس المسار) لحد ~target_mb.
     بيحسب البت-ريت من المدة، وبينزّل الدقة لو الفيديو طويل جداً، وبيعيد المحاولة لو لسه كبير.
     لو الضغط ما نفعش بيسيب الأصلي زي ما هو. بيرجّع المسار.
     """
+    if dest:  # نسخة مضغوطة جنب الأصلي: الأصلي ما يتلمسش
+        import shutil
+        shutil.copy2(src, dest)
+        src = dest
     p = Path(src)
     limit = limit_mb * 1024 * 1024
     if not p.exists() or p.stat().st_size <= limit:
@@ -49,14 +53,15 @@ def compress_video(src: str, limit_mb: float = LIMIT_MB, target_mb: float = TARG
         h = _pick_height(src_h, vb)
         vf = ["-vf", f"scale=-2:{h}"] if h < src_h else []
         cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", str(p), *vf,
-               "-threads", "1", "-c:v", "libx264", "-preset", PRESET, "-pix_fmt", "yuv420p",
+               "-threads", "1", "-c:v", "libx264", "-preset", PRESET,
+               "-x264-params", "rc-lookahead=10:ref=2:bframes=2:lookahead-threads=1", "-pix_fmt", "yuv420p",
                "-b:v", f"{int(vb)}k", "-maxrate", f"{int(vb * 1.3)}k", "-bufsize", f"{int(vb * 2)}k",
                "-c:a", "aac", "-b:a", f"{AUDIO_KBPS}k", "-ac", "1",
                "-movflags", "+faststart", str(tmp)]
         r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
         if r.returncode != 0 or not tmp.exists() or tmp.stat().st_size == 0:
             tmp.unlink(missing_ok=True)
-            raise RuntimeError(f"فشل ضغط الفيديو: {(r.stderr or '')[-300:]}")
+            raise RuntimeError(f"فشل ضغط الفيديو (ffmpeg code {r.returncode}{' = اتقتل من الرامات' if r.returncode in (-9, 137) else ''}): {(r.stderr or '')[-200:]}")
         size = tmp.stat().st_size
         best = tmp
         if size <= limit:
