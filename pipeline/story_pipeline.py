@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Callable, Awaitable
 
 from engine.assets_manager import ensure_scene_assets
-from engine.script_gen import (discover_models, head_numbers_enabled, pick_thumbnail_scene, short_title, finalize_scenes, generate_outline, generate_story_part, model_chain,
+from engine.script_gen import (discover_models, head_numbers_enabled, pick_thumbnail_scene, short_title, finalize_scenes, generate_outline, normalize_outfits, generate_story_part, model_chain,
                                classify_gemini_error)
 from engine.voice_and_concat import edge_is_dead, generate_narration, concat_scene_videos, split_for_telegram
 from engine.renderer import render_scene, render_thumbnail
@@ -214,6 +214,7 @@ async def run_cartoon_episode_pipeline(
     story_title = f"قصة: {topic[:50]}"
     previous_summary = ""
     part_summaries: list[str] = []
+    outfit_state: dict = {}  # آخر زي لكل شخصية (بيتنقل من جزء للتاني)
     global_scene_counter = 0
     tasks: list[asyncio.Task] = []
 
@@ -262,6 +263,7 @@ async def run_cartoon_episode_pipeline(
                     previous_summary=previous_summary,
                     previous_tail=previous_tail,
                     outline=outline,
+                    outfit_state=dict(outfit_state),
                     background_usage=dict(Counter(x.get("background") for x in all_scenes if x.get("background"))),
                     character_usage=dict(Counter(c.get("name") for x in all_scenes for c in x.get("characters", []) if c.get("name"))),
                     known_characters=sorted({c.get("name") for x in all_scenes for c in x.get("characters", []) if c.get("name")}),
@@ -275,6 +277,7 @@ async def run_cartoon_episode_pipeline(
                 story_title = part_data["title"]
 
             part_scenes = part_data.get("scenes", [])
+            outfit_state = normalize_outfits(part_scenes, outfit_state)  # يشتغل مع الأجزاء الجديدة والمسترجعة
             for sc in part_scenes:
                 global_scene_counter += 1
                 sc["id"] = global_scene_counter
