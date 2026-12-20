@@ -219,7 +219,7 @@ async def on_startup(app: Application) -> None:
         return
     auto = os.environ.get("AUTO_RESUME", "true").strip().lower() not in ("0", "false", "off", "no")
     n = int(st.get("auto_resumes", 0)) + 1
-    limit = int(os.environ.get("AUTO_RESUME_RESTARTS", "30"))
+    limit = int(os.environ.get("AUTO_RESUME_RESTARTS", "5"))
     try:
         if not auto or n > limit:
             why = "الاستكمال التلقائي متوقف" if not auto else f"وقفت الاستكمال التلقائي بعد {limit} محاولات"
@@ -234,8 +234,8 @@ async def on_startup(app: Application) -> None:
             chat_id, f"♻️ السيرفر اتعمله restart. هكمّل الحلقة تلقائياً من آخر نقطة (المرة {n}/{limit}):\n{st['topic'][:80]}")
         kwargs = {**_job_kwargs(), **st.get("kwargs", {}), "resume": True}
         vault = await _make_vault(shim)
+        save_job_state(chat_id, st["topic"], kwargs, auto_resumes=n)  # قبل التشغيل (كان بعده فبيمسح phase)
         await jobs.start(shim, st["topic"], vault=vault, **kwargs)
-        save_job_state(chat_id, st["topic"], kwargs, auto_resumes=n)
     except Exception as e:  # noqa: BLE001
         try:
             await app.bot.send_message(chat_id, f"⚠️ تعذّر الاستكمال التلقائي: {str(e)[:150]}", reply_markup=RECOVER_KB)
