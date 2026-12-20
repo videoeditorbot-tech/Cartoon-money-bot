@@ -8,6 +8,8 @@ from google import genai
 from google.genai import types
 
 from engine.assets_manager import safe_name, scan_assets
+from engine.outfits import OUTFIT_HINTS, OUTFIT_NAMES
+from engine.seating import is_humanoid
 
 
 def _thinking_off(model_name: str) -> dict:
@@ -98,6 +100,7 @@ ALLOWED_EMOTIONS = ["neutral", "talk", "happy", "sad", "shock", "angry", "thinki
 ALLOWED_ACTIONS = ["idle", "walk", "run", "idle_shake", "pop_in", "sit"]
 ALLOWED_CAMERAS = ["static", "zoom_in_slow", "snap_zoom_face", "pan_right", "pan_left"]
 ALLOWED_POSITIONS = ["left", "center", "right", "left_to_center"]
+ALLOWED_OUTFITS = OUTFIT_NAMES
 
 
 def get_response_schema() -> dict:
@@ -111,8 +114,9 @@ def get_response_schema() -> dict:
             "emotion": {"type": "STRING", "enum": ALLOWED_EMOTIONS},
             "talking": {"type": "BOOLEAN"},
             "head_number": {"type": "STRING"},  # رقم يظهر فوق راس الشخصية (أرقام إنجليزية فقط) أو ""
+            "outfit": {"type": "STRING", "enum": ALLOWED_OUTFITS},  # زي الشخصية في المشهد
         },
-        "required": ["name", "position", "action", "emotion", "talking"],
+        "required": ["name", "position", "action", "emotion", "talking", "outfit"],
     }
     scene = {
         "type": "OBJECT",
@@ -257,7 +261,8 @@ def get_outline_schema() -> dict:
             "logline": {"type": "STRING"},
             "setting": {"type": "STRING"},
             "characters": {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {
-                "name": {"type": "STRING"}, "role": {"type": "STRING"}, "number": {"type": "STRING"}},
+                "name": {"type": "STRING"}, "role": {"type": "STRING"}, "number": {"type": "STRING"},
+                "wardrobe": {"type": "STRING"}},
                 "required": ["name", "role"]}},
             "twist": {"type": "STRING"},
             "secret": {"type": "STRING"},
@@ -615,6 +620,21 @@ def limit_sitting(scenes: list[dict]) -> None:
                 c["action"] = "idle"
 
 
+def normalize_outfits(scenes: list[dict], state: dict | None = None) -> dict:
+    """الزي يفضل ثابت لحد ما القصة تغيّره (الشخصيات اللي بدون زي بتكمّل بآخر زي ليها). بيرجّع آخر زي لكل شخصية."""
+    cur = dict(state or {})
+    for sc in scenes:
+        for c in sc.get("characters") or []:
+            nm = c.get("name") or "hero"
+            if not is_humanoid(nm):
+                c["outfit"] = "default"
+                continue
+            if c.get("outfit") in ALLOWED_OUTFITS:
+                cur[nm] = c["outfit"]
+            c["outfit"] = cur.get(nm, "default")
+    return cur
+
+
 def finalize_scenes(scenes: list[dict], assets_dir: str | None = None, outline: dict | None = None,
                     numbers: bool = False) -> list[dict]:
     """نقطة دخول واحدة: تنضيف نهائي لكل مشاهد الحلقة (آمن لو اتنادى أكتر من مرة)."""
@@ -626,6 +646,7 @@ def finalize_scenes(scenes: list[dict], assets_dir: str | None = None, outline: 
     diversify_backgrounds(scenes, set(avail["backgrounds"]))
     cast_from_narration(scenes, outline)
     fill_cast(scenes, outline)
+    normalize_outfits(scenes)
     assign_vehicles(scenes, set(avail["sfx"]))
     punch_up_opening(scenes, list(avail["sfx"]))
     calm_camera(scenes)
@@ -794,6 +815,7 @@ def generate_outline(
    - المفاجأة الكبرى (twist) هي لحظة كشف السر. وزّع التلميحات (clues) بحيث كل جزء يقرّب المشاهد من السر من غير ما يكشفه، ويفضل المشاهد يخمّن ويتفاجئ.
    - ممنوع تكشف السر أو تلمّح له بوضوح قبل الجزء الأخير. وممنوع يكون العنوان حارق للسر؛ العنوان يلمّح إن في سر بس.
 10. الإبداع: ابعد عن الأفكار المستهلكة والنمطية. اعمل فكرة قصة جريئة ومبتكرة بعنصر مميّز (قاعدة غريبة، غرض له سر، زاوية سرد غير متوقعة)، وشخصيات لها دوافع حقيقية، وتفاصيل صغيرة تفضل في بال المشاهد، ولحظة عاطفية أو ضحكة أو صدمة مش متوقعة. لو أول فكرة جت في بالك عادية، غيّرها.
+11. الملابس: كل شخصية ليها زيها الأصلي (default). لو تطور القصة بيغيّر وضع شخصية (بقت غنية، أفلست، اتسجنت، بدأت شغلانة معينة)، خطّط لتغيير زيها واكتب في حقل `wardrobe` بتاعها متى يتغيّر ولأي زي من: {', '.join(ALLOWED_OUTFITS)}. اربط التغيير بحدث واضح يخدم الحبكة (مثلاً: لابس زي السجن بعد ما اتقبض عليه)، واتركه فاضي للشخصيات اللي زيها ما بيتغيّرش.
 """
     prompt = f"""
 فكرة القصة: {topic}
@@ -835,6 +857,7 @@ def _outline_text(outline: dict | None, part_number: int, total_parts: int) -> s
         f"المكان والزمان: {outline.get('setting', '')}",
         "الشخصيات: " + "، ".join(
             f"{c.get('name')} ({c.get('role')})" + (f" [الرقم فوق راسه: {c.get('number')}]" if c.get("number") else "")
+            + (f" [الملابس: {c.get('wardrobe')}]" if c.get("wardrobe") else "")
             for c in outline.get("characters", [])),
         f"المفاجأة الكبرى (تُكشف في الجزء الأخير): {outline.get('twist', '')}",
         f"السر (مخفي عن المشاهد، يتكشف في آخر الفيديو فقط): {outline.get('secret', '')}",
@@ -865,6 +888,7 @@ def generate_story_part(
     previous_tail: list[str] | None = None,
     background_usage: dict | None = None,
     character_usage: dict | None = None,
+    outfit_state: dict | None = None,
 ) -> dict:
     api_key = os.environ.get("GEMINI_API_KEY")
     if not api_key:
@@ -906,6 +930,11 @@ def generate_story_part(
         if use_numbers
         else "16. لا تكتب `head_number` أبداً (اتركه \"\" في كل الشخصيات): الحلقة دي من غير أرقام فوق الرؤوس."
     )
+    outfit_list = "\n".join(f"   - {k}: {v}" for k, v in OUTFIT_HINTS.items())
+    outfit_block = (
+        "آخر زي لكل شخصية (كمّل بيه إلا لو الأحداث بتغيّره): " + "، ".join(f"{k}={v}" for k, v in outfit_state.items()) + "\n"
+        if outfit_state else ""
+    )
     system_instruction = f"""
 أنت كاتب سيناريو محترف لحلقات كرتون طويلة على يوتيوب بأسلوب الحكايات المشوّقة والمفارقات (Storytime & Twists).
 هدفك قصة مفهومة وممتعة ومترابطة من أول مشهد لآخر مشهد، مش مشاهد متفرقة. كل مشهد تقريباً 5 إلى 10 ثواني كلام (12 إلى 28 كلمة).
@@ -938,6 +967,9 @@ def generate_story_part(
 18. إيقاع الافتتاحية (أول جزء فقط): أول 45 ثانية (أول 8 مشاهد تقريباً) لازم تكون سريعة: جمل قصيرة 8 إلى 14 كلمة، قطع كل 4–5 ثواني، أول مشهدين هوك صادم أو سؤال محيّر، وممنوع المقدمات البطيئة والوصف الطويل. بعدها ارجع للإيقاع الطبيعي.
 19. السر: لو في "السر" في خطة القصة، المشاهد لازم يعرف إن فيه سر من أول مشهدين (الجزء الأول)، من غير ما تكشفه. في الأجزاء اللي بعدها، كل 6 إلى 8 مشاهد تقريباً رجّع التشويق بتلميح قصير أو تذكير بالسر (مختلف الصياغة كل مرة، من غير حشو)، ولا تكشف السر إلا في آخر مشاهد الجزء الأخير.
 20. حقل `summary`: ملخص من 3 إلى 5 جمل لأهم الأحداث اللي حصلت في هذا الجزء بالترتيب (مش وصف مشاهد) عشان الجزء اللي بعده يكمّل منها بدون تكرار.
+21. الأزياء (`outfit` لكل شخصية في كل مشهد، إلزامي): الأصل `default` (زي الشخصية الأصلي). غيّره فقط لما القصة تقتضي: تبقى غنية فـ rich، تفلس أو تتشرّد فـ poor، تتحبس فـ prison، تشتغل شغلانة معينة فالزي المناسب. الأزياء المتاحة:
+{outfit_list}
+   خلّي الزي ثابت للشخصية طول ما حالتها مستمرة (prison طول فترة السجن مثلاً)، ومتغيّروش من غير سبب في الأحداث. الزي للبشر فقط؛ الحيوانات والسيارات `default`. ولما زي شخصية يتغيّر لمّح لده بجملة قصيرة في التعليق (مثلاً: لبس بدلة فخمة، لبس زي السجن).
 """
 
     if part_number == total_parts:
@@ -972,7 +1004,7 @@ def generate_story_part(
 {("آخر تعليقات في الجزء السابق (كمّل بعدها مباشرة):\n" + tail) if tail else ""}
 
 الشخصيات المعروفة (استخدم نفس الأسماء): {', '.join(chars) or 'اختر أنت'}
-{char_block}
+{char_block}{outfit_block}
 {bg_block}المؤثرات الصوتية المتاحة: {', '.join(sfx_available) or 'لا يوجد (اترك sfx فارغاً)'}
 
 {opening_rule}
@@ -1026,5 +1058,8 @@ def generate_story_part(
             ch["name"] = safe_name(ch.get("name") or "") or "hero"
             ch["talking"] = bool(ch.get("talking"))
             ch["head_number"] = _clean_head_number(ch.get("head_number")) if use_numbers else ""
+            if ch.get("outfit") not in ALLOWED_OUTFITS:
+                ch["outfit"] = ""
 
+    data["outfit_state"] = normalize_outfits(scenes, outfit_state)
     return data
