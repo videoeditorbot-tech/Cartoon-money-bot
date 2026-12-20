@@ -10,7 +10,7 @@ from pathlib import Path
 
 import edge_tts
 
-TELEGRAM_SAFE_MB = 45  # حد تليجرام للبوتات 50MB، وبنسيب هامش
+TELEGRAM_SAFE_MB = float(os.getenv("TELEGRAM_SAFE_MB", "15"))  # أجزاء صغيرة عشان رامات السيرفر (مكتبة تليجرام بتحمّل الملف كله في الرامات)
 
 
 async def _synthesize_async(text: str, output_mp3: str, voice: str, rate: str) -> None:
@@ -200,7 +200,7 @@ def split_for_telegram(video_path: str, max_mb: float = TELEGRAM_SAFE_MB) -> lis
         if not ok:
             raise RuntimeError(f"فشل تقسيم الفيديو: {err}")
         files = sorted(src.parent.glob(f"{src.stem}_part*.mp4"))
-        if files and all(f.stat().st_size <= 49 * 1024 * 1024 for f in files):
+        if files and all(f.stat().st_size <= (max_mb + 4) * 1024 * 1024 for f in files):
             return [str(f) for f in files]
         parts += 1
     raise RuntimeError("تعذّر تقسيم الفيديو لأجزاء أقل من حد تليجرام.")
