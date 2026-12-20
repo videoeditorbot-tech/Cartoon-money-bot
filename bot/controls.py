@@ -80,6 +80,18 @@ def clear_job_state() -> None:
     JOB_STATE.unlink(missing_ok=True)
 
 
+def mark_job_phase(phase: str) -> None:
+    """بيسجّل مرحلة الحلقة في ملف الحالة (uploading = الحلقة خلصت وبتتبعت، sent = اتبعتت) عشان restart وقت الإرسال ما يعيدش الإنتاج في لفة."""
+    try:
+        st = json.loads(JOB_STATE.read_text(encoding="utf-8"))
+        st["phase"] = phase
+        tmp = JOB_STATE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(st, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, JOB_STATE)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 class _ShimMessage:
     def __init__(self, bot, chat_id):
         self._bot, self._chat_id = bot, chat_id
@@ -204,6 +216,7 @@ class JobManager:
                         pass
                     await asyncio.sleep(delay)
             await status.edit_text(f"✅ خلص: {result['title']} ({result['total_scenes']} مشهد)")
+            mark_job_phase("uploading")  # لو السيرفر وقع من هنا لحد الإرسال: ما نعيدش الحلقة تلقائياً (لفة لا نهائية)
             parts = [Path(p) for p in result.get("final_parts") or [result["final_video_path"]]]
             sent = 0
             for n, part in enumerate(parts, start=1):
