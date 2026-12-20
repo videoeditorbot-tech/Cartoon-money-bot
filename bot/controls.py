@@ -37,6 +37,8 @@ PAUSE_KB = InlineKeyboardMarkup([[InlineKeyboardButton("⏸ إيقاف مؤقت"
 RESUME_KB = InlineKeyboardMarkup([[InlineKeyboardButton("▶️ استئناف", callback_data="resume_job"), STOP_BTN]])
 
 # ---- حالة الحلقة الجارية: بتتحفظ عشان /continue يكمّل بعد أي restart أو drop للسيرفر ----
+from engine.tg_stream import reply_media
+
 JOB_STATE = Path("temp") / "job_state.json"
 
 
@@ -222,23 +224,28 @@ class JobManager:
             await status.edit_text(f"✅ خلص: {result['title']} ({result['total_scenes']} مشهد)")
             mark_job_phase("uploading")  # لو السيرفر وقع من هنا لحد الإرسال: ما نعيدش الحلقة تلقائياً (لفة لا نهائية)
             parts = [Path(p) for p in result.get("final_parts") or [result["final_video_path"]]]
+            small = Path(result["small_path"]) if result.get("small_path") else None
+            recs = result.get("vault_records") or []
+            rec_id = (recs[0] or {}).get("file_id") if recs else None
             sent = 0
             for n, part in enumerate(parts, start=1):
                 if not part.exists():
                     continue
-                cap = result["title"] + (f" — جزء {n}/{len(parts)}" if len(parts) > 1 else "")
+                cap = result["title"] + (f" — جزء {n}/{len(parts)} (الجودة الأصلية)" if len(parts) > 1 else "")
                 try:
-                    with open(part, "rb") as f:
-                        if len(parts) == 1:
-                            await update.effective_message.reply_video(
-                                f, caption=cap, supports_streaming=True,
-                                read_timeout=300, write_timeout=300, connect_timeout=30)
-                        else:  # أجزاء: كـ ملفات عشان تتحمّل بجودتها الأصلية وتتدمج بعدين
-                            await update.effective_message.reply_document(
-                                f, caption=cap, read_timeout=300, write_timeout=300, connect_timeout=30)
+                    fid = rec_id if result.get("vault_matches_final") else None  # من المخزن: من غير رفع/رامات
+                    await reply_media(update.effective_message, file_id=fid, path=part,
+                                      kind="video" if len(parts) == 1 else "document", caption=cap)
                     sent += 1
                 except Exception as e:  # noqa: BLE001
                     await update.effective_message.reply_text(f"⚠️ تعذّر إرسال الجزء {n}: {str(e)[:150]}")
+            if small and small.exists():  # نسخة كاملة مضغوطة بجانب الأجزاء
+                try:
+                    fid = rec_id if result.get("vault_matches_small") else None
+                    await reply_media(update.effective_message, file_id=fid, path=small, kind="video",
+                                      caption=f"{result['title']} — 🗜️ نسخة كاملة مضغوطة في فيديو واحد")
+                except Exception as e:  # noqa: BLE001
+                    await update.effective_message.reply_text(f"⚠️ تعذّر إرسال النسخة المضغوطة: {str(e)[:150]}")
             thumb = result.get("thumbnail_path")
             if thumb and Path(thumb).exists():
                 titles = result.get("titles") or []
@@ -246,13 +253,12 @@ class JobManager:
                 if titles:
                     cap += "\n🏷️ عناوين مقترحة (≤60 حرف):\n" + "\n".join(f"{i}) {t}" for i, t in enumerate(titles, 1))
                 try:
-                    with open(thumb, "rb") as f:
-                        await update.effective_message.reply_photo(f, caption=cap[:1000])
+                    await reply_media(update.effective_message, file_id=None, path=thumb, kind="photo", caption=cap[:1000])
                 except Exception as e:  # noqa: BLE001
                     await update.effective_message.reply_text(f"⚠️ تعذّر إرسال الصورة المصغّرة: {str(e)[:120]}")
             if len(parts) > 1 and sent:
                 await update.effective_message.reply_text(
-                    "🧩 الفيديو اتقسّم بسبب حد تليجرام (50MB). لدمج الأجزاء بدون فقد جودة:\n"
+                    "🧩 الأجزاء بالجودة الأصلية (حد تليجرام 50MB)، والنسخة المضغوطة فيديو واحد كامل. لدمج الأجزاء بدون فقد جودة:\n"
                     "ffmpeg -f concat -safe 0 -i list.txt -c copy full.mp4\n"
                     "(list.txt فيه سطر `file 'اسم_الجزء.mp4'` لكل جزء بالترتيب)")
             # امسح النسخة المحلية بس لو اتبعتت أو اتحفظت في المخزن
@@ -260,6 +266,8 @@ class JobManager:
                 clear_job_state()  # خلصت وانبعتت: مفيش حاجة تتكمّل
                 for part in parts:
                     part.unlink(missing_ok=True)
+                if small:
+                    small.unlink(missing_ok=True)
                 Path(result["final_video_path"]).unlink(missing_ok=True)
         except asyncio.CancelledError:
             try:
