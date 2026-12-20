@@ -5,6 +5,8 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw
 
+from engine import outfits
+
 NON_HUMAN = ("car_", "bird_", "cat_", "dog_", "bear_", "panda", "pig_", "rabbit_", "frog_")
 HIP = 0.60      # نسبة الخصر من ارتفاع الشخصية (من فوق)
 LEG_SQUASH = 0.42
@@ -15,9 +17,9 @@ def is_humanoid(name: str) -> bool:
 
 
 @lru_cache(maxsize=64)
-def make_sit_sprite(path_str: str) -> Image.Image:
+def make_sit_sprite(path_str: str, outfit: str = "") -> Image.Image:
     """نفس الـ canvas بالظبط (نفس الارتفاع) عشان مقياس الرسم ما يتغيرش: الجزء العلوي ثابت والرجلين مضغوطتين."""
-    img = Image.open(path_str).convert("RGBA")
+    img = outfits.load_outfit_image(path_str, outfit)
     bbox = img.getchannel("A").getbbox()
     if not bbox:
         return img
