@@ -11,6 +11,14 @@ from storage.telegram_vault import TelegramVaultManager
 jobs = JobManager()
 
 
+async def safe_answer(q, *args, **kwargs) -> None:
+    """q.answer من غير ما يوقف الـ handler لو الضغطة قديمة (Query is too old بعد restart)."""
+    try:
+        await q.answer(*args, **kwargs)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def parse_vault_chat_ids() -> list[str]:
     raw = os.environ.get("VAULT_CHAT_IDS", "")
     return [x.strip() for x in raw.split(",") if x.strip()]
@@ -177,9 +185,9 @@ async def on_recover_button(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     """الأزرار: ▶️ استكمال الحلقة / 📤 ابعت الفيديو المجمع (نفس /continue و /sendlast)."""
     q = update.callback_query
     if not is_admin(update):
-        await q.answer("مش مسموحلك", show_alert=True)
+        await safe_answer(q, "مش مسموحلك", show_alert=True)
         return
-    await q.answer("تمام، جاري التنفيذ...")
+    await safe_answer(q, "تمام، جاري التنفيذ...")
     if q.data == "do_continue":
         await continue_cmd(update, context)
     else:
@@ -189,7 +197,7 @@ async def on_recover_button(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 async def on_startup(app: Application) -> None:
     """
     بعد أي restart/وقوع للسيرفر: لو فيه حلقة ناقصة بنكمّلها تلقائياً من آخر نقطة (AUTO_RESUME=false لإلغاء ده).
-    حماية من لفة لا نهائية: بعد AUTO_RESUME_RESTARTS (افتراضي 15) استكمالات ورا بعض من غير ما تخلص، بنقف ونسيب لك الزر.
+    حماية من لفة لا نهائية: بعد AUTO_RESUME_RESTARTS (افتراضي 30) استكمالات ورا بعض من غير ما تخلص، بنقف ونسيب لك الزر.
     """
     st = load_job_state()
     if not st:
@@ -197,7 +205,7 @@ async def on_startup(app: Application) -> None:
     chat_id = st["chat_id"]
     auto = os.environ.get("AUTO_RESUME", "true").strip().lower() not in ("0", "false", "off", "no")
     n = int(st.get("auto_resumes", 0)) + 1
-    limit = int(os.environ.get("AUTO_RESUME_RESTARTS", "15"))
+    limit = int(os.environ.get("AUTO_RESUME_RESTARTS", "30"))
     try:
         if not auto or n > limit:
             why = "الاستكمال التلقائي متوقف" if not auto else f"وقفت الاستكمال التلقائي بعد {limit} محاولات"
