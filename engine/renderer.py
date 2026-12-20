@@ -83,9 +83,72 @@ def _placeholder_sprite(char_name: str, emotion: str, action: str, target_h: int
     return box.resize((max(1, int(target_h * aspect)), target_h), Image.Resampling.BILINEAR)
 
 
+@lru_cache(maxsize=64)
+def _face_on_neutral(folder_str: str, emotion: str, target_h: int, outfit: str = "") -> Image.Image:
+    """
+    إصلاح "الدراع الزيادة": صور التعبيرات (thinking/shock/happy/talk...) فيها دراع مرفوع مرسوم جوّاها،
+    ولما الشخصية تمسك غرض (لوح/تليفون...) الكود بيرسم دراع جديد فوقها فبيبان 3 إيدين.
+    الحل: جسم الشخصية من neutral.png (دراعها نازل) + الوش بتاع التعبير بس.
+    الوش بيتحدد من بشرة الوش المتصلة بالبق (مش من شكل الراس كله) عشان الشعر الطويل/الدراع المرفوع ما يتسحبوش معاه.
+    """
+    folder = Path(folder_str)
+    neutral = outfits.load_outfit_image(str(folder / "neutral.png"), outfit)
+    emo = outfits.load_outfit_image(str(folder / f"{emotion}.png"), outfit)
+    if emo.size != neutral.size:
+        emo = emo.resize(neutral.size, Image.Resampling.BILINEAR)
+    geom = outfits.char_geometry(str(folder / "neutral.png"))
+    W, H = neutral.size
+
+    sc = 300 / H if H > 300 else 1.0          # التحليل على نسخة صغيرة (أسرع)، وبعدين الماسك يكبر
+    sw, sh = max(1, int(W * sc)), max(1, int(H * sc))
+    small = emo.resize((sw, sh), Image.Resampling.BILINEAR)
+    skin = tuple(int(c) for c in geom["skin"][:3])
+    diff = ImageChops.difference(small.convert("RGB"), Image.new("RGB", (sw, sh), skin))
+    r, g, b = diff.split()
+    dist = ImageChops.add(ImageChops.add(r, g), b)
+    skin_m = ImageChops.multiply(dist.point(lambda v: 255 if v < 70 else 0),
+                                 small.getchannel("A").point(lambda v: 255 if v > 200 else 0))
+
+    mx, my = int(geom["mouth"][0] * sw), int(geom["mouth"][1] * sh)
+    seed = None
+    for rad in range(0, max(6, sh // 12)):    # أقرب بكسل بشرة للبق
+        for dy in range(-rad, rad + 1):
+            for dx in range(-rad, rad + 1):
+                x, y = mx + dx, my + dy
+                if 0 <= x < sw and 0 <= y < sh and skin_m.getpixel((x, y)) == 255:
+                    seed = (x, y)
+                    break
+            if seed:
+                break
+        if seed:
+            break
+    if seed is None:
+        return _load_sprite(str(folder / f"{emotion}.png"), target_h, outfit)
+
+    flood = skin_m.copy()
+    ImageDraw.floodfill(flood, seed, 128)     # بشرة الوش المتصلة فقط (الإيد المرفوعة مفصولة عنه)
+    face = flood.point(lambda v: 255 if v == 128 else 0)
+    k_close = (sh // 14) | 1                  # يقفل فتحات العيون والبق
+    face = face.filter(ImageFilter.MaxFilter(k_close)).filter(ImageFilter.MinFilter(k_close))
+    face = face.filter(ImageFilter.MaxFilter((sh // 12) | 1))  # يشمل الحواجب وحافة الشعر والخط الخارجي
+    mask = face.resize((W, H), Image.Resampling.BILINEAR)
+    mask = ImageChops.multiply(mask, emo.getchannel("A"))
+
+    out = neutral.copy()
+    patch = emo.copy()
+    patch.putalpha(mask)
+    out.alpha_composite(patch)
+    aspect = out.width / max(1, out.height)
+    return out.resize((max(1, int(target_h * aspect)), target_h), Image.Resampling.BILINEAR)
+
+
+def _prop_uses_arms(prop: str) -> bool:
+    return bool(prop) and prop != "none" and prop in props.PROPS
+
+
 def resolve_character_sprite(
     assets_dir: Path, char_name: str, emotion: str, action: str,
-    frame_idx: int, fps: int, target_h: int, outfit: str = "",
+    frame_idx: int, fps: int, target_h: int, outfit: str = "", prop: str = "",
 ) -> Image.Image:
     """
     ترتيب البحث: walk_N.png ← <emotion>.png ← neutral.png ← مربع بديل.
@@ -111,6 +174,14 @@ def resolve_character_sprite(
             p = folder / f"{prefix}_{step}.png"
             if p.exists():
                 return _load_sprite(str(p), target_h, outfit)
+
+    # شخصية بشرية ماسكة غرض + تعبير فيه دراع مرفوع: راس التعبير على جسم neutral (من غير دراع زيادة)
+    if (_prop_uses_arms(prop) and emotion != "neutral" and outfits.can_wear(char_name)
+            and (folder / "neutral.png").exists() and (folder / f"{emotion}.png").exists()):
+        try:
+            return _face_on_neutral(str(folder), emotion, target_h, outfit)
+        except Exception:  # noqa: BLE001  # لو فشل نرجع للسلوك القديم
+            pass
 
     p = folder / f"{emotion}.png"
     if p.exists():
@@ -548,7 +619,7 @@ def render_scene(
                 sitting = action == "sit" and seating.is_humanoid(ch.get("name", "hero"))
                 sprite = resolve_character_sprite(
                     assets_p, ch.get("name", "hero"), emotion, sprite_action, i, fps, target_h,
-                    ch.get("outfit") or "",
+                    ch.get("outfit") or "", ch.get("prop") or "",
                 )
                 sprite = tinted(sprite)
                 cx, cy = compute_position(
