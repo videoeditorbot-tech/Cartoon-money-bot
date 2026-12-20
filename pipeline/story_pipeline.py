@@ -326,9 +326,10 @@ async def run_cartoon_episode_pipeline(
             final_video_path = final_info["path"]
             final_parts = list(final_info["parts"])
             # فيديو اتعمل قبل كده وكبير؟ اضغطه وأعد التقسيم لو لسه محتاج
-            if Path(final_video_path).exists() and Path(final_video_path).stat().st_size > LIMIT_MB * 1024 * 1024:
+            if Path(final_video_path).exists():
                 await compress_if_big(final_video_path)
-                for old_part in final_parts:
+                # أعد التقسيم دايماً بالحد الحالي (أجزاء قديمة صغيرة من نسخة سابقة ما تتستخدمش تاني)
+                for old_part in list(final_parts) + [str(x) for x in Path(final_video_path).parent.glob(f"{Path(final_video_path).stem}_part*.mp4")]:
                     if old_part != final_video_path:
                         Path(old_part).unlink(missing_ok=True)
                 final_parts = await run_blocking(split_for_telegram, video_path=final_video_path)
@@ -484,8 +485,13 @@ async def run_cartoon_episode_pipeline(
             for n, part in enumerate(final_parts, start=1):
                 suffix = f"_part{n:02d}" if len(final_parts) > 1 else ""
                 try:
+                    _key = f"final_{story_title[:30]}{suffix}"
+                    _old = vault.index.get(_key)
+                    if resume and _old and _old.get("file_id"):  # اترفع قبل الـ restart: استخدمه ومترفعوش تاني
+                        vault_records.append(_old)
+                        continue
                     vault_records.append(await vault.upload_file(
-                        key_name=f"final_{story_title[:30]}{suffix}",
+                        key_name=_key,
                         file_path=part,
                         caption=f"🎬 {story_title}{f' (جزء {n}/{len(final_parts)})' if suffix else ''}\nعدد المشاهد: {total_scenes}",
                         delete_local_after=False,
