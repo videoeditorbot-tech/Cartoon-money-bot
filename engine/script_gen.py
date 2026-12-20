@@ -8,7 +8,8 @@ from google import genai
 from google.genai import types
 
 from engine.assets_manager import safe_name, scan_assets
-from engine.outfits import OUTFIT_HINTS, OUTFIT_NAMES
+from engine.outfits import OUTFIT_HINTS, OUTFIT_NAMES, can_wear
+from engine.props import PROP_HINTS, PROP_NAMES, infer_prop
 from engine.seating import is_humanoid
 
 
@@ -101,6 +102,7 @@ ALLOWED_ACTIONS = ["idle", "walk", "run", "idle_shake", "pop_in", "sit"]
 ALLOWED_CAMERAS = ["static", "zoom_in_slow", "snap_zoom_face", "pan_right", "pan_left"]
 ALLOWED_POSITIONS = ["left", "center", "right", "left_to_center"]
 ALLOWED_OUTFITS = OUTFIT_NAMES
+ALLOWED_PROPS = PROP_NAMES
 
 
 def get_response_schema() -> dict:
@@ -115,8 +117,9 @@ def get_response_schema() -> dict:
             "talking": {"type": "BOOLEAN"},
             "head_number": {"type": "STRING"},  # رقم يظهر فوق راس الشخصية (أرقام إنجليزية فقط) أو ""
             "outfit": {"type": "STRING", "enum": ALLOWED_OUTFITS},  # زي الشخصية في المشهد
+            "prop": {"type": "STRING", "enum": ALLOWED_PROPS},  # غرض في إيد الشخصية/قدامها (تليفون، بيتزا...) أو none
         },
-        "required": ["name", "position", "action", "emotion", "talking", "outfit"],
+        "required": ["name", "position", "action", "emotion", "talking", "outfit", "prop"],
     }
     scene = {
         "type": "OBJECT",
@@ -626,13 +629,30 @@ def normalize_outfits(scenes: list[dict], state: dict | None = None) -> dict:
     for sc in scenes:
         for c in sc.get("characters") or []:
             nm = c.get("name") or "hero"
-            if not is_humanoid(nm):
+            if not can_wear(nm):
                 c["outfit"] = "default"
                 continue
             if c.get("outfit") in ALLOWED_OUTFITS:
                 cur[nm] = c["outfit"]
             c["outfit"] = cur.get(nm, "default")
     return cur
+
+
+def normalize_props(scenes: list[dict]) -> None:
+    """الأغراض (تليفون/أكل...): غرض واحد لكل شخصية بشرية. لو المشهد بيذكر غرض في التعليق والـ AI نسي يكتبه نستنتجه بالكلمات."""
+    for sc in scenes:
+        chars = sc.get("characters") or []
+        for c in chars:
+            if c.get("prop") not in ALLOWED_PROPS or not can_wear(c.get("name") or "hero"):
+                c["prop"] = "none"
+        if any(c["prop"] != "none" for c in chars):
+            continue
+        name = infer_prop(f"{sc.get('narration', '')} {sc.get('on_screen_text', '')}")
+        humans = [c for c in chars if can_wear(c.get("name") or "hero")]
+        if name == "none" or not humans or sc.get("vehicle") == "sports_car":
+            continue
+        pick = next((c for c in humans if c.get("talking")), humans[0]) if name in ("phone", "microphone") else humans[0]
+        pick["prop"] = name
 
 
 def finalize_scenes(scenes: list[dict], assets_dir: str | None = None, outline: dict | None = None,
@@ -647,6 +667,7 @@ def finalize_scenes(scenes: list[dict], assets_dir: str | None = None, outline: 
     cast_from_narration(scenes, outline)
     fill_cast(scenes, outline)
     normalize_outfits(scenes)
+    normalize_props(scenes)
     assign_vehicles(scenes, set(avail["sfx"]))
     punch_up_opening(scenes, list(avail["sfx"]))
     calm_camera(scenes)
@@ -931,6 +952,7 @@ def generate_story_part(
         else "16. لا تكتب `head_number` أبداً (اتركه \"\" في كل الشخصيات): الحلقة دي من غير أرقام فوق الرؤوس."
     )
     outfit_list = "\n".join(f"   - {k}: {v}" for k, v in OUTFIT_HINTS.items())
+    prop_list = "\n".join(f"   - {k}: {v}" for k, v in PROP_HINTS.items())
     outfit_block = (
         "آخر زي لكل شخصية (كمّل بيه إلا لو الأحداث بتغيّره): " + "، ".join(f"{k}={v}" for k, v in outfit_state.items()) + "\n"
         if outfit_state else ""
@@ -970,6 +992,9 @@ def generate_story_part(
 21. الأزياء (`outfit` لكل شخصية في كل مشهد، إلزامي): الأصل `default` (زي الشخصية الأصلي). غيّره فقط لما القصة تقتضي: تبقى غنية فـ rich، تفلس أو تتشرّد فـ poor، تتحبس فـ prison، تشتغل شغلانة معينة فالزي المناسب. الأزياء المتاحة:
 {outfit_list}
    خلّي الزي ثابت للشخصية طول ما حالتها مستمرة (prison طول فترة السجن مثلاً)، ومتغيّروش من غير سبب في الأحداث. الزي للبشر فقط؛ الحيوانات والسيارات `default`. ولما زي شخصية يتغيّر لمّح لده بجملة قصيرة في التعليق (مثلاً: لبس بدلة فخمة، لبس زي السجن).
+22. الأغراض (`prop` لكل شخصية في كل مشهد، إلزامي): خلّي المشاهد واقعية: لو التعليق أو الحدث فيه شخصية بتستخدم حاجة (بتتكلم في التليفون، بتاكل بيتزا، بتشرب قهوة، بتقرا كتاب، ماسكة فلوس، شايلة شنطة، بتشتغل على لابتوب...) لازم تكتب اسم الغرض في `prop` بتاعها وهيظهر فعلاً في إيدها أو قدامها ومعاه حركة مناسبة (التليفون على ودنها وهي بتتكلم، الأكل بيتحط عند بقها). غرض واحد بس لكل شخصية، والأغراض المتاحة:
+{prop_list}
+   اكتب `none` لما مفيش غرض. اللي الشخصية بتستخدمه لازم يتطابق مع كلام التعليق في نفس المشهد، وكرّره في المشاهد المتتالية طول ما النشاط مستمر (مثلاً بتاكل بيتزا لمدة مشهدين)، وشيله لما النشاط يخلص. ما تحطش غرض من غير سبب واضح، والأغراض للبشر فقط (مش الحيوانات ولا السيارات).
 """
 
     if part_number == total_parts:
@@ -1060,6 +1085,8 @@ def generate_story_part(
             ch["head_number"] = _clean_head_number(ch.get("head_number")) if use_numbers else ""
             if ch.get("outfit") not in ALLOWED_OUTFITS:
                 ch["outfit"] = ""
+            if ch.get("prop") not in ALLOWED_PROPS:
+                ch["prop"] = "none"
 
     data["outfit_state"] = normalize_outfits(scenes, outfit_state)
     return data
