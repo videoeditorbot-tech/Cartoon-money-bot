@@ -111,7 +111,8 @@ def _l1(a: tuple, b: tuple) -> int:
 
 
 def _default_params() -> dict:
-    return {"skin": (240, 200, 160), "head": [], "chin": HEAD, "hip": HIP_LINE, "tie": None, "head_depth": HEAD}
+    return {"skin": (240, 200, 160), "head": [], "chin": HEAD, "hip": HIP_LINE, "tie": None, "head_depth": HEAD,
+            "hand_r": (0.8, 0.66), "hand_l": (0.2, 0.66), "mouth": (0.5, 0.25), "ear_r": (0.62, 0.18), "head_top": 0.02, "unit": 0.95}
 
 
 @lru_cache(maxsize=64)
@@ -227,6 +228,26 @@ def _analyze(img: Image.Image) -> dict:
     tie = _top_colors(rgb, alpha, (cx - max(2, int(bw * 0.06)), chin_row + 1, cx + max(2, int(bw * 0.06)), y0 + int(bh * P["hip"])),
                       skip=lambda r, g, b: not (r > 150 and g < 90 and b < 110), limit=1)
     P["tie"] = tie[0][0] if tie and tie[0][1] > 0.25 else None
+
+    # 6) هندسة للأغراض (تليفون/أكل...): مكان الإيدين والبق والودن وأعلى الراس، كنسب من الصورة كلها (نفس النسب لكل الفريمات)
+    Wf, Hf = float(rgb.width), float(rgb.height)
+    gy0, gy1 = chin_row + int(bh * 0.06), y0 + int(bh * P["hip"])
+    sp = skin.load()
+    for side, name in ((1, "hand_r"), (-1, "hand_l")):
+        pts = [(x, y) for y in range(gy0, min(rgb.height, gy1 + int(bh * 0.08)))
+               for x in (range(cx + 1, x1 + 1) if side == 1 else range(x0, cx))
+               if x < rgb.width and sp[x, y]]
+        if pts:
+            low = max(y for _, y in pts)
+            sel = [(x, y) for x, y in pts if y >= low - int(bh * 0.05)]
+            P[name] = (sum(x for x, _ in sel) / len(sel) / Wf, sum(y for _, y in sel) / len(sel) / Hf)
+        else:
+            P[name] = ((cx + side * bw * 0.42) / Wf, (y0 + bh * 0.66) / Hf)
+    face_w = (mx / 255.0 * rgb.width) if mx else bw * 0.4
+    P["mouth"] = (cx / Wf, (y0 + bh * P["chin"] * 0.84) / Hf)
+    P["ear_r"] = ((cx + face_w / 2) / Wf, (y0 + bh * P["chin"] * 0.55) / Hf)
+    P["head_top"] = y0 / Hf
+    P["unit"] = bh / Hf  # ارتفاع الشخصية كنسبة من الصورة (مقياس حجم الأغراض)
     return P
 
 
@@ -358,3 +379,11 @@ def load_outfit_image(path_str: str, outfit: str = "") -> Image.Image:
             except Exception:  # noqa: BLE001
                 log.exception("outfits: فشل تلوين %s بزي %s، هيتعرض الزي الأصلي", path_str, outfit)
     return Image.open(p).convert("RGBA")
+
+
+
+def char_geometry(path_str: str) -> dict:
+    """هندسة الشخصية (إيدين/بق/ودن...) من neutral.png بتاعها، بتستخدمها engine/props.py لتركيب الأغراض."""
+    p = Path(path_str)
+    neutral = p.parent / "neutral.png" if p.name != "neutral.png" else p
+    return _analyze_path(str(neutral)) if neutral.exists() else _default_params()
