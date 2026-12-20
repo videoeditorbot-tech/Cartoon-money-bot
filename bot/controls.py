@@ -49,20 +49,24 @@ async def safe_answer(q, *args, **kwargs) -> None:
 
 
 def save_job_state(chat_id: int, topic: str, kwargs: dict, auto_resumes: int | None = None) -> None:
-    """auto_resumes: عدد مرات الاستكمال التلقائي بعد restart (None = احتفظ بالقديم لو ده استكمال، وصفّره لو حلقة جديدة)."""
+    """auto_resumes: عدد مرات الاستكمال التلقائي بعد restart (None = احتفظ بالقديم لو ده استكمال، وصفّره لو حلقة جديدة).
+    بيحافظ على مفتاح phase لنفس الحلقة (uploading/sent) عشان حماية اللفة اللانهائية ما تتمسحش."""
     try:
+        prev = {}
+        try:
+            prev = json.loads(JOB_STATE.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            pass
         if auto_resumes is None:
-            prev = {}
-            try:
-                prev = json.loads(JOB_STATE.read_text(encoding="utf-8"))
-            except Exception:  # noqa: BLE001
-                pass
             auto_resumes = int(prev.get("auto_resumes", 0)) if kwargs.get("resume") else 0
+        same_episode = prev.get("topic") == topic
         JOB_STATE.parent.mkdir(parents=True, exist_ok=True)
         safe = {k: v for k, v in kwargs.items() if isinstance(v, (str, int, float, bool)) and k != "resume"}
+        data = {"chat_id": chat_id, "topic": topic, "kwargs": safe, "auto_resumes": auto_resumes}
+        if prev.get("phase") and same_episode and (kwargs.get("resume") or auto_resumes):
+            data["phase"] = prev["phase"]
         tmp = JOB_STATE.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"chat_id": chat_id, "topic": topic, "kwargs": safe, "auto_resumes": auto_resumes},
-                                  ensure_ascii=False), encoding="utf-8")
+        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
         os.replace(tmp, JOB_STATE)
     except Exception:  # noqa: BLE001
         pass
