@@ -10,6 +10,7 @@ from google.genai import types
 from engine.assets_manager import safe_name, scan_assets
 from engine.outfits import OUTFIT_HINTS, OUTFIT_NAMES, can_wear
 from engine.props import PROP_HINTS, PROP_NAMES, infer_prop
+from engine.scene_objects import BG_HAS, OBJECT_HINTS, OBJECT_NAMES, OBJECT_POSITIONS, infer_object
 from engine.seating import is_humanoid
 
 
@@ -103,6 +104,7 @@ ALLOWED_CAMERAS = ["static", "zoom_in_slow", "snap_zoom_face", "pan_right", "pan
 ALLOWED_POSITIONS = ["left", "center", "right", "left_to_center"]
 ALLOWED_OUTFITS = OUTFIT_NAMES
 ALLOWED_PROPS = PROP_NAMES
+ALLOWED_OBJECTS = OBJECT_NAMES
 
 
 def get_response_schema() -> dict:
@@ -132,10 +134,19 @@ def get_response_schema() -> dict:
             "vehicle": {"type": "STRING"},  # "sports_car" = أول شخصية سايقة عربية رياضية (من غير enum: Gemini بيرفض قيمة فاضية فيه)
             "narration": {"type": "STRING"},
             "characters": {"type": "ARRAY", "items": character},
+            "objects": {"type": "ARRAY", "items": {  # أغراض كبيرة في المشهد (تلاجة، غسالة، تلفزيون...) أو قايمة فاضية
+                "type": "OBJECT",
+                "properties": {
+                    "name": {"type": "STRING", "enum": ALLOWED_OBJECTS},
+                    "position": {"type": "STRING", "enum": OBJECT_POSITIONS},
+                    "active": {"type": "BOOLEAN"},
+                },
+                "required": ["name", "position", "active"],
+            }},
             "on_screen_text": {"type": "STRING"},
         },
         "required": ["id", "background", "camera", "duration_hint", "sfx",
-                     "narration", "characters", "on_screen_text"],
+                     "narration", "characters", "objects", "on_screen_text"],
     }
     return {
         "type": "OBJECT",
@@ -655,6 +666,28 @@ def normalize_props(scenes: list[dict]) -> None:
         pick["prop"] = name
 
 
+def normalize_objects(scenes: list[dict]) -> None:
+    """أغراض المشهد الكبيرة (تلاجة/غسالة/تلفزيون...): حد أقصى 2، من غير تكرار، ومن غير اللي مرسوم أصلاً في الخلفية."""
+    for sc in scenes:
+        bg = str(sc.get("background", "")).lower()
+        has = set()
+        for key, items in BG_HAS.items():
+            if key in bg:
+                has |= items
+        seen, clean = set(), []
+        for o in sc.get("objects") or []:
+            if not isinstance(o, dict) or o.get("name") not in ALLOWED_OBJECTS or o["name"] in seen or o["name"] in has:
+                continue
+            seen.add(o["name"])
+            clean.append({"name": o["name"], "position": o.get("position") if o.get("position") in OBJECT_POSITIONS else "right",
+                          "active": bool(o.get("active"))})
+        if not clean:  # Gemini نسي: نستنتج من التعليق
+            name, active = infer_object(f"{sc.get('narration', '')} {sc.get('on_screen_text', '')}")
+            if name != "none" and name not in has:
+                clean = [{"name": name, "position": "right", "active": active}]
+        sc["objects"] = clean[:2]
+
+
 def finalize_scenes(scenes: list[dict], assets_dir: str | None = None, outline: dict | None = None,
                     numbers: bool = False) -> list[dict]:
     """نقطة دخول واحدة: تنضيف نهائي لكل مشاهد الحلقة (آمن لو اتنادى أكتر من مرة)."""
@@ -668,6 +701,7 @@ def finalize_scenes(scenes: list[dict], assets_dir: str | None = None, outline: 
     fill_cast(scenes, outline)
     normalize_outfits(scenes)
     normalize_props(scenes)
+    normalize_objects(scenes)
     assign_vehicles(scenes, set(avail["sfx"]))
     punch_up_opening(scenes, list(avail["sfx"]))
     calm_camera(scenes)
@@ -953,6 +987,7 @@ def generate_story_part(
     )
     outfit_list = "\n".join(f"   - {k}: {v}" for k, v in OUTFIT_HINTS.items())
     prop_list = "\n".join(f"   - {k}: {v}" for k, v in PROP_HINTS.items())
+    object_list = "\n".join(f"   - {k}: {v}" for k, v in OBJECT_HINTS.items())
     outfit_block = (
         "آخر زي لكل شخصية (كمّل بيه إلا لو الأحداث بتغيّره): " + "، ".join(f"{k}={v}" for k, v in outfit_state.items()) + "\n"
         if outfit_state else ""
@@ -995,6 +1030,8 @@ def generate_story_part(
 22. الأغراض (`prop` لكل شخصية في كل مشهد، إلزامي): خلّي المشاهد واقعية: لو التعليق أو الحدث فيه شخصية بتستخدم حاجة (بتتكلم في التليفون، بتاكل بيتزا، بتشرب قهوة، بتقرا كتاب، ماسكة فلوس، شايلة شنطة، بتشتغل على لابتوب...) لازم تكتب اسم الغرض في `prop` بتاعها وهيظهر فعلاً في إيدها أو قدامها ومعاه حركة مناسبة (التليفون على ودنها وهي بتتكلم، الأكل بيتحط عند بقها). غرض واحد بس لكل شخصية، والأغراض المتاحة:
 {prop_list}
    اكتب `none` لما مفيش غرض. اللي الشخصية بتستخدمه لازم يتطابق مع كلام التعليق في نفس المشهد، وكرّره في المشاهد المتتالية طول ما النشاط مستمر (مثلاً بتاكل بيتزا لمدة مشهدين)، وشيله لما النشاط يخلص. ما تحطش غرض من غير سبب واضح، والأغراض للبشر فقط (مش الحيوانات ولا السيارات).
+23. أغراض المشهد الكبيرة (`objects` في كل مشهد، إلزامي، ممكن تكون قايمة فاضية []): لو الأحداث بتحصل حوالين جهاز أو أثاث (فتح التلاجة، غسيل الأطباق، الغسيل، الطبخ، التلفزيون، سحب فلوس من الصراف، فتح الخزنة، العزف على البيانو...) ضيفه هنا بدل ما تكتفي بالوصف، وهيظهر على الأرض في المشهد. كل غرض فيه `name` و`position` (left/center/right، الأفضل في الجنب الفاضي بعيد عن الشخصيات) و`active`: true لما الشخصية بتستخدمه دلوقتي (الباب مفتوح، الشاشة شغالة، الشعلة منوّرة) وfalse لو مجرد موجود. حد أقصى غرضين في المشهد. ما تكررش غرض موجود أصلاً في الخلفية (مثلاً التلاجة والبوتاجاز في خلفية المطبخ، الكنبة والتلفزيون في الصالون، السرير في أوضة النوم، المكتبة في المكتبة): الأجهزة هنا للمواضع اللي الخلفية ما فيهاش الغرض ده. حطّ الشخصية اللي بتستخدمه في الجنب القريب منه. الأغراض المتاحة:
+{object_list}
 """
 
     if part_number == total_parts:
