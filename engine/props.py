@@ -207,6 +207,212 @@ def _key(d, W, H):
         d.rectangle([W * 0.56, H * y, W * 0.78, H * (y + 0.07)], fill=(214, 172, 52, 255), outline=OUT, width=S)
 
 
+def _donut(d, W, H):
+    lw = _lw(W)
+    d.ellipse([W * 0.04, H * 0.08, W * 0.96, H * 0.96], fill=(222, 164, 96, 255), outline=OUT, width=lw)
+    d.ellipse([W * 0.1, H * 0.12, W * 0.9, H * 0.82], fill=(246, 130, 176, 255))
+    d.ellipse([W * 0.36, H * 0.34, W * 0.64, H * 0.62], fill=(0, 0, 0, 0), outline=OUT, width=lw)
+    d.ellipse([W * 0.37, H * 0.35, W * 0.63, H * 0.61], fill=(0, 0, 0, 0))
+    for x, y, c in ((0.22, 0.3, (255, 240, 120)), (0.74, 0.28, (120, 220, 255)), (0.3, 0.66, (255, 255, 255)), (0.7, 0.66, (255, 240, 120)), (0.5, 0.2, (255, 255, 255))):
+        d.rectangle([W * x, H * y, W * x + S * 4, H * y + S * 2], fill=c + (255,))
+
+
+def _hotdog(d, W, H):
+    lw = _lw(H)
+    d.rounded_rectangle([W * 0.02, H * 0.28, W * 0.98, H * 0.92], int(H * 0.3), fill=(226, 166, 88, 255), outline=OUT, width=lw)
+    d.rounded_rectangle([0, H * 0.14, W, H * 0.6], int(H * 0.22), fill=(196, 70, 56, 255), outline=OUT, width=lw)
+    d.line([(W * 0.1, H * 0.34), (W * 0.3, H * 0.22), (W * 0.5, H * 0.34), (W * 0.7, H * 0.22), (W * 0.9, H * 0.34)], fill=(250, 210, 60, 255), width=lw, joint="curve")
+
+
+def _popcorn(d, W, H):
+    lw = _lw(W)
+    for x, y in ((0.2, 0.18), (0.42, 0.06), (0.64, 0.16), (0.3, 0.3), (0.55, 0.3), (0.76, 0.3)):
+        r = W * 0.15
+        d.ellipse([W * x - r + r * 0.6, H * y - r * 0.6, W * x + r + r * 0.6, H * y + r * 1.4], fill=(255, 244, 200, 255), outline=(220, 180, 90, 255), width=S)
+    d.polygon([(W * 0.1, H * 0.4), (W * 0.9, H * 0.4), (W * 0.8, H * 0.98), (W * 0.2, H * 0.98)], fill=(230, 60, 60, 255))
+    for x in (0.3, 0.5, 0.7):
+        d.polygon([(W * (x - 0.07), H * 0.4), (W * (x + 0.03), H * 0.4), (W * (x + 0.0), H * 0.98), (W * (x - 0.1), H * 0.98)], fill=(255, 255, 255, 235))
+    d.line([(W * 0.1, H * 0.4), (W * 0.2, H * 0.98), (W * 0.8, H * 0.98), (W * 0.9, H * 0.4), (W * 0.1, H * 0.4)], fill=OUT, width=lw, joint="curve")
+
+
+def _soda(d, W, H):
+    lw = _lw(W)
+    d.rounded_rectangle([W * 0.16, H * 0.05, W * 0.84, H * 0.97], int(W * 0.12), fill=(214, 48, 52, 255), outline=OUT, width=lw)
+    d.rectangle([W * 0.18, H * 0.38, W * 0.82, H * 0.64], fill=(250, 250, 250, 255))
+    d.ellipse([W * 0.34, H * 0.42, W * 0.66, H * 0.6], fill=(214, 48, 52, 255))
+    d.rectangle([W * 0.2, H * 0.03, W * 0.8, H * 0.1], fill=(200, 204, 214, 255), outline=OUT, width=S)
+
+
+def _watermelon(d, W, H):
+    lw = _lw(W)
+    d.pieslice([0, -H * 0.95, W, H * 0.98], 0, 180, fill=(70, 150, 70, 255), outline=OUT, width=lw)
+    d.pieslice([W * 0.07, -H * 0.8, W * 0.93, H * 0.82], 0, 180, fill=(236, 70, 86, 255))
+    d.pieslice([W * 0.05, -H * 0.84, W * 0.95, H * 0.86], 0, 180, outline=(250, 244, 230, 255), width=S * 2)
+    for x, y in ((0.3, 0.3), (0.5, 0.45), (0.7, 0.3), (0.4, 0.2), (0.62, 0.18)):
+        d.ellipse([W * x - S, H * y - S * 2, W * x + S, H * y + S * 2], fill=(40, 30, 40, 255))
+
+
+def _magnifier(d, W, H):
+    lw = _lw(W)
+    d.line([(W * 0.62, H * 0.62), (W * 0.9, H * 0.98)], fill=(110, 70, 44, 255), width=lw * 3)
+    d.ellipse([W * 0.04, H * 0.02, W * 0.76, H * 0.64], fill=(190, 230, 250, 200), outline=OUT, width=lw * 2)
+    d.arc([W * 0.14, H * 0.1, W * 0.5, H * 0.34], 200, 280, fill=(255, 255, 255, 255), width=lw)
+
+
+def _flashlight(d, W, H):
+    lw = _lw(W)
+    d.rounded_rectangle([W * 0.3, H * 0.3, W * 0.7, H * 0.98], int(W * 0.1), fill=(60, 64, 78, 255), outline=OUT, width=lw)
+    d.polygon([(W * 0.2, H * 0.02), (W * 0.8, H * 0.02), (W * 0.7, H * 0.32), (W * 0.3, H * 0.32)], fill=(230, 190, 60, 255), outline=OUT)
+    d.line([(W * 0.2, H * 0.02), (W * 0.3, H * 0.32), (W * 0.7, H * 0.32), (W * 0.8, H * 0.02), (W * 0.2, H * 0.02)], fill=OUT, width=lw, joint="curve")
+    d.ellipse([W * 0.28, 0, W * 0.72, H * 0.1], fill=(255, 250, 200, 255), outline=OUT, width=S)
+
+
+def _hammer(d, W, H):
+    lw = _lw(W)
+    d.rounded_rectangle([W * 0.42, H * 0.2, W * 0.58, H * 0.98], int(W * 0.05), fill=(170, 112, 62, 255), outline=OUT, width=lw)
+    d.rounded_rectangle([W * 0.06, H * 0.02, W * 0.94, H * 0.28], int(W * 0.06), fill=(120, 126, 140, 255), outline=OUT, width=lw)
+    d.rectangle([W * 0.06, H * 0.04, W * 0.2, H * 0.26], fill=(90, 96, 110, 255))
+
+
+def _trophy(d, W, H):
+    lw = _lw(W)
+    d.arc([W * 0.0, H * 0.1, W * 0.34, H * 0.46], 90, 270, fill=(224, 170, 40, 255), width=lw * 2)
+    d.arc([W * 0.66, H * 0.1, W * 1.0, H * 0.46], 270, 90, fill=(224, 170, 40, 255), width=lw * 2)
+    d.polygon([(W * 0.2, H * 0.05), (W * 0.8, H * 0.05), (W * 0.7, H * 0.5), (W * 0.3, H * 0.5)], fill=(246, 200, 60, 255))
+    d.pieslice([W * 0.2, H * 0.1, W * 0.8, H * 0.7], 0, 180, fill=(246, 200, 60, 255), outline=OUT, width=lw)
+    d.rectangle([W * 0.44, H * 0.5, W * 0.56, H * 0.78], fill=(224, 170, 40, 255), outline=OUT, width=S)
+    d.rounded_rectangle([W * 0.26, H * 0.78, W * 0.74, H * 0.98], int(H * 0.05), fill=(120, 80, 50, 255), outline=OUT, width=lw)
+    d.ellipse([W * 0.38, H * 0.2, W * 0.62, H * 0.4], fill=(255, 235, 150, 255))
+
+
+def _balloon(d, W, H):
+    lw = _lw(W)
+    d.line([(W * 0.5, H * 0.66), (W * 0.42, H * 0.8), (W * 0.58, H * 0.9), (W * 0.5, H * 0.99)], fill=(80, 80, 90, 255), width=S * 2, joint="curve")
+    d.polygon([(W * 0.46, H * 0.64), (W * 0.54, H * 0.64), (W * 0.5, H * 0.7)], fill=(220, 60, 90, 255))
+    d.ellipse([W * 0.05, H * 0.02, W * 0.95, H * 0.68], fill=(228, 66, 96, 255), outline=OUT, width=lw)
+    d.ellipse([W * 0.2, H * 0.1, W * 0.36, H * 0.26], fill=(255, 190, 200, 255))
+
+
+def _football(d, W, H):
+    lw = _lw(W)
+    d.ellipse([W * 0.02, H * 0.02, W * 0.98, H * 0.98], fill=(250, 250, 250, 255), outline=OUT, width=lw)
+    d.regular_polygon((W * 0.5, H * 0.5, W * 0.17), 5, fill=(40, 40, 50, 255))
+    for ang in range(5):
+        a = math.radians(-90 + ang * 72)
+        x, y = W * 0.5 + math.cos(a) * W * 0.24, H * 0.5 + math.sin(a) * H * 0.24
+        d.line([(x, y), (W * 0.5 + math.cos(a) * W * 0.46, H * 0.5 + math.sin(a) * H * 0.46)], fill=OUT, width=S)
+
+
+def _guitar(d, W, H):
+    lw = _lw(H)
+    d.rectangle([0, H * 0.4, W * 0.55, H * 0.58], fill=(120, 80, 50, 255), outline=OUT, width=lw)
+    d.rectangle([0, H * 0.34, W * 0.1, H * 0.64], fill=(70, 46, 34, 255), outline=OUT, width=lw)
+    d.ellipse([W * 0.38, H * 0.2, W * 0.78, H * 0.8], fill=(206, 130, 60, 255), outline=OUT, width=lw)
+    d.ellipse([W * 0.58, H * 0.0, W * 1.0, H * 1.0], fill=(206, 130, 60, 255), outline=OUT, width=lw)
+    d.ellipse([W * 0.5, H * 0.34, W * 0.72, H * 0.66], fill=(50, 34, 30, 255))
+    d.line([(W * 0.1, H * 0.49), (W * 0.82, H * 0.49)], fill=(240, 240, 240, 255), width=S)
+
+
+def _envelope(d, W, H):
+    lw = _lw(W)
+    d.rectangle([W * 0.03, H * 0.1, W * 0.97, H * 0.92], fill=(250, 246, 232, 255), outline=OUT, width=lw)
+    d.line([(W * 0.03, H * 0.1), (W * 0.5, H * 0.58), (W * 0.97, H * 0.1)], fill=OUT, width=lw, joint="curve")
+    d.ellipse([W * 0.42, H * 0.5, W * 0.58, H * 0.7], fill=(214, 60, 70, 255), outline=OUT, width=S)
+
+
+def _clipboard(d, W, H):
+    lw = _lw(W)
+    d.rounded_rectangle([W * 0.06, H * 0.06, W * 0.94, H * 0.98], int(W * 0.06), fill=(168, 118, 70, 255), outline=OUT, width=lw)
+    d.rectangle([W * 0.14, H * 0.16, W * 0.86, H * 0.92], fill=(250, 248, 240, 255))
+    d.rounded_rectangle([W * 0.34, H * 0.0, W * 0.66, H * 0.14], int(W * 0.04), fill=(150, 154, 168, 255), outline=OUT, width=S)
+    for y in (0.3, 0.42, 0.54, 0.66, 0.78):
+        d.rectangle([W * 0.22, H * y, W * (0.78 if y < 0.7 else 0.6), H * y + H * 0.03], fill=(120, 124, 140, 255))
+
+
+def _teddy(d, W, H):
+    lw = _lw(W)
+    brown, light = (176, 122, 76, 255), (230, 190, 140, 255)
+    for x in (0.12, 0.7):
+        d.ellipse([W * x, H * 0.0, W * (x + 0.18), H * 0.18], fill=brown, outline=OUT, width=S)
+    d.ellipse([W * 0.2, H * 0.4, W * 0.8, H * 0.98], fill=brown, outline=OUT, width=lw)
+    d.ellipse([W * 0.3, H * 0.52, W * 0.7, H * 0.9], fill=light)
+    d.ellipse([W * 0.14, H * 0.02, W * 0.86, H * 0.52], fill=brown, outline=OUT, width=lw)
+    d.ellipse([W * 0.34, H * 0.26, W * 0.66, H * 0.46], fill=light)
+    d.ellipse([W * 0.44, H * 0.28, W * 0.56, H * 0.34], fill=OUT)
+    for x in (0.34, 0.6):
+        d.ellipse([W * x, H * 0.16, W * (x + 0.06), H * 0.24], fill=OUT)
+
+
+def _chest(d, W, H):
+    lw = _lw(W)
+    d.rounded_rectangle([W * 0.04, H * 0.45, W * 0.96, H * 0.98], int(W * 0.04), fill=(138, 90, 52, 255), outline=OUT, width=lw)
+    d.pieslice([W * 0.04, H * 0.04, W * 0.96, H * 1.0], 180, 360, fill=(158, 106, 60, 255), outline=OUT, width=lw)
+    d.rectangle([W * 0.04, H * 0.46, W * 0.96, H * 0.56], fill=(224, 170, 40, 255), outline=OUT, width=S)
+    d.rounded_rectangle([W * 0.43, H * 0.42, W * 0.57, H * 0.7], int(W * 0.03), fill=(246, 200, 60, 255), outline=OUT, width=S)
+    d.rectangle([W * 0.2, H * 0.08, W * 0.28, H * 0.98], fill=(224, 170, 40, 255))
+    d.rectangle([W * 0.72, H * 0.08, W * 0.8, H * 0.98], fill=(224, 170, 40, 255))
+
+
+def _plate(d, W, H):
+    lw = _lw(W)
+    d.ellipse([0, H * 0.3, W, H * 0.98], fill=(250, 250, 252, 255), outline=OUT, width=lw)
+    d.ellipse([W * 0.14, H * 0.42, W * 0.86, H * 0.86], outline=(200, 206, 218, 255), width=S * 2)
+    d.ellipse([W * 0.3, H * 0.18, W * 0.7, H * 0.62], fill=(250, 214, 90, 255), outline=OUT, width=S)
+    d.ellipse([W * 0.44, H * 0.28, W * 0.56, H * 0.46], fill=(236, 150, 60, 255))
+
+
+def _frying_pan(d, W, H):
+    lw = _lw(H)
+    d.rounded_rectangle([W * 0.5, H * 0.38, W * 1.0, H * 0.58], int(H * 0.08), fill=(80, 60, 50, 255), outline=OUT, width=lw)
+    d.ellipse([0, H * 0.1, W * 0.62, H * 0.9], fill=(70, 74, 88, 255), outline=OUT, width=lw)
+    d.ellipse([W * 0.06, H * 0.18, W * 0.56, H * 0.8], fill=(48, 52, 64, 255))
+    d.ellipse([W * 0.16, H * 0.3, W * 0.42, H * 0.58], fill=(255, 250, 240, 255))
+    d.ellipse([W * 0.23, H * 0.36, W * 0.35, H * 0.5], fill=(250, 200, 50, 255))
+
+
+def _broom(d, W, H):
+    lw = _lw(W)
+    d.rectangle([W * 0.46, H * 0.0, W * 0.54, H * 0.7], fill=(170, 118, 70, 255), outline=OUT, width=S)
+    d.polygon([(W * 0.3, H * 0.66), (W * 0.7, H * 0.66), (W * 0.98, H * 0.99), (W * 0.02, H * 0.99)], fill=(232, 190, 80, 255), outline=OUT)
+    d.rectangle([W * 0.3, H * 0.64, W * 0.7, H * 0.72], fill=(90, 130, 200, 255), outline=OUT, width=S)
+    for x in (0.2, 0.35, 0.5, 0.65, 0.8):
+        d.line([(W * (0.4 + (x - 0.5) * 0.4), H * 0.72), (W * x, H * 0.98)], fill=(190, 150, 60, 255), width=S)
+
+
+def _bucket(d, W, H):
+    lw = _lw(W)
+    d.arc([W * 0.12, H * 0.0, W * 0.88, H * 0.7], 180, 360, fill=OUT, width=lw)
+    d.polygon([(W * 0.08, H * 0.28), (W * 0.92, H * 0.28), (W * 0.8, H * 0.98), (W * 0.2, H * 0.98)], fill=(70, 150, 220, 255), outline=OUT)
+    d.line([(W * 0.08, H * 0.28), (W * 0.2, H * 0.98), (W * 0.8, H * 0.98), (W * 0.92, H * 0.28), (W * 0.08, H * 0.28)], fill=OUT, width=lw, joint="curve")
+    d.ellipse([W * 0.08, H * 0.22, W * 0.92, H * 0.36], fill=(150, 210, 250, 255), outline=OUT, width=S)
+
+
+def _remote(d, W, H):
+    lw = _lw(W)
+    d.rounded_rectangle([W * 0.2, 0, W * 0.8, H * 0.99], int(W * 0.2), fill=(50, 54, 68, 255), outline=OUT, width=lw)
+    d.ellipse([W * 0.34, H * 0.05, W * 0.66, H * 0.05 + W * 0.32], fill=(220, 60, 60, 255))
+    for r in range(4):
+        for c in range(2):
+            d.ellipse([W * (0.3 + c * 0.24), H * (0.28 + r * 0.16), W * (0.3 + c * 0.24 + 0.16), H * (0.28 + r * 0.16) + W * 0.16], fill=(190, 196, 210, 255))
+
+
+def _tray(d, W, H):
+    lw = _lw(H)
+    d.ellipse([0, H * 0.74, W, H * 0.98], fill=(190, 196, 210, 255), outline=OUT, width=lw)
+    d.rounded_rectangle([W * 0.14, H * 0.28, W * 0.34, H * 0.78], int(W * 0.04), fill=(250, 250, 252, 255), outline=OUT, width=S)
+    d.polygon([(W * 0.46, H * 0.38), (W * 0.72, H * 0.38), (W * 0.68, H * 0.8), (W * 0.5, H * 0.8)], fill=(250, 244, 230, 255), outline=OUT)
+    d.rectangle([W * 0.47, H * 0.5, W * 0.71, H * 0.62], fill=(150, 98, 62, 255))
+    d.ellipse([W * 0.76, H * 0.52, W * 0.94, H * 0.78], fill=(214, 48, 52, 255), outline=OUT, width=S)
+
+
+def _dumbbell(d, W, H):
+    lw = _lw(H)
+    d.rectangle([W * 0.2, H * 0.4, W * 0.8, H * 0.6], fill=(150, 156, 170, 255), outline=OUT, width=S)
+    for x0 in (0.0, 0.1, 0.8, 0.9):
+        h = 0.0 if x0 in (0.1, 0.8) else 0.14
+        d.rounded_rectangle([W * x0, H * (0.12 + h), W * (x0 + 0.1), H * (0.88 - h)], int(W * 0.02), fill=(60, 64, 78, 255), outline=OUT, width=S)
+
+
 # الاسم: (وصف عربي للـ AI، النوع، الارتفاع كنسبة من طول الشخصية، العرض/الارتفاع، دالة الرسم، نقطة الإمساك (x,y) داخل الغرض)
 PROPS: dict[str, dict] = {
     "phone": {"hint": "تليفون محمول (مكالمة، رسالة، تصفح)", "mode": "ear", "h": 0.13, "ar": 0.55, "draw": _phone, "grip": (0.5, 0.8)},
@@ -229,11 +435,34 @@ PROPS: dict[str, dict] = {
     "shopping_bag": {"hint": "شنطة مشتريات (تسوق)", "mode": "carry", "h": 0.15, "ar": 0.85, "draw": _shopping_bag, "grip": (0.5, 0.1)},
     "umbrella": {"hint": "شمسية (مطر)", "mode": "umbrella", "h": 0.2, "ar": 2.6, "draw": _umbrella, "grip": (0.5, 0.97)},
     "microphone": {"hint": "ميكروفون (مذيع، غنا، خطبة)", "mode": "mic", "h": 0.12, "ar": 0.4, "draw": _microphone, "grip": (0.5, 0.85)},
+    "donut": {"hint": "دونات (حلويات)", "mode": "eat", "h": 0.09, "ar": 1.0, "draw": _donut, "grip": (0.5, 0.6)},
+    "hotdog": {"hint": "هوت دوج (أكل سريع)", "mode": "eat", "h": 0.07, "ar": 2.0, "draw": _hotdog, "grip": (0.5, 0.6)},
+    "popcorn": {"hint": "علبة فشار (سينما، فرجة)", "mode": "eat", "h": 0.13, "ar": 0.85, "draw": _popcorn, "grip": (0.5, 0.75)},
+    "soda": {"hint": "علبة مشروب غازي (شرب، استراحة)", "mode": "eat", "h": 0.13, "ar": 0.5, "draw": _soda, "grip": (0.5, 0.65)},
+    "watermelon": {"hint": "شريحة بطيخ (صيف)", "mode": "eat", "h": 0.08, "ar": 1.6, "draw": _watermelon, "grip": (0.5, 0.5)},
+    "magnifier": {"hint": "عدسة مكبرة (تحقيق، بحث عن دليل)", "mode": "hold", "h": 0.14, "ar": 0.95, "draw": _magnifier, "grip": (0.82, 0.82)},
+    "flashlight": {"hint": "كشاف/بطارية (ظلام، كهف، بحث)", "mode": "hold", "h": 0.14, "ar": 0.5, "draw": _flashlight, "grip": (0.5, 0.72)},
+    "hammer": {"hint": "شاكوش (شغل يدوي، تصليح)", "mode": "hold", "h": 0.15, "ar": 0.8, "draw": _hammer, "grip": (0.5, 0.78)},
+    "trophy": {"hint": "كأس (فوز، بطولة، جايزة)", "mode": "hold", "h": 0.15, "ar": 0.85, "draw": _trophy, "grip": (0.5, 0.82)},
+    "balloon": {"hint": "بالونة (احتفال، حفلة، أطفال)", "mode": "hold", "h": 0.26, "ar": 0.62, "draw": _balloon, "grip": (0.5, 0.97)},
+    "football": {"hint": "كورة (لعب، رياضة)", "mode": "hold", "h": 0.1, "ar": 1.0, "draw": _football, "grip": (0.5, 0.75)},
+    "guitar": {"hint": "جيتار (موسيقى، غنا)", "mode": "both", "h": 0.12, "ar": 2.3, "draw": _guitar, "grip": (0.5, 0.8)},
+    "envelope": {"hint": "جواب/ظرف (رسالة، استدعاء، فاتورة)", "mode": "both", "h": 0.09, "ar": 1.4, "draw": _envelope, "grip": (0.5, 0.8)},
+    "clipboard": {"hint": "لوح ورق/ملف (تقرير، فحص، شغل مكتبي)", "mode": "both", "h": 0.14, "ar": 0.75, "draw": _clipboard, "grip": (0.5, 0.8)},
+    "teddy": {"hint": "دبدوب لعبة (طفل، هدية)", "mode": "both", "h": 0.13, "ar": 0.9, "draw": _teddy, "grip": (0.5, 0.8)},
+    "treasure_chest": {"hint": "صندوق كنز (اكتشاف، ثروة، سر)", "mode": "both", "h": 0.12, "ar": 1.3, "draw": _chest, "grip": (0.5, 0.85)},
+    "plate": {"hint": "طبق أكل (تقديم وجبة، مطبخ، سفرة)", "mode": "both", "h": 0.09, "ar": 1.2, "draw": _plate, "grip": (0.5, 0.8)},
+    "tray": {"hint": "صينية عليها أكل ومشروب (ضيافة، جارسون)", "mode": "both", "h": 0.1, "ar": 1.5, "draw": _tray, "grip": (0.5, 0.85)},
+    "frying_pan": {"hint": "طاسة (طبخ)", "mode": "hold", "h": 0.1, "ar": 1.7, "draw": _frying_pan, "grip": (0.82, 0.48)},
+    "broom": {"hint": "مقشة (تنضيف)", "mode": "hold", "h": 0.32, "ar": 0.4, "draw": _broom, "grip": (0.5, 0.35)},
+    "bucket": {"hint": "جردل مياه (تنضيف، غسيل)", "mode": "carry", "h": 0.12, "ar": 0.95, "draw": _bucket, "grip": (0.5, 0.05)},
+    "remote": {"hint": "ريموت تلفزيون (فرجة)", "mode": "hold", "h": 0.12, "ar": 0.3, "draw": _remote, "grip": (0.5, 0.6)},
+    "dumbbell": {"hint": "دمبل (رياضة، جيم)", "mode": "hold", "h": 0.07, "ar": 2.2, "draw": _dumbbell, "grip": (0.5, 0.5)},
 }
 PROP_NAMES = ["none"] + list(PROPS)
 PROP_HINTS = {k: v["hint"] for k, v in PROPS.items()}
 # بتتحط على المكتب لو الشخصية قاعدة ورا مكتب
-_DESK_OK = {"pizza", "burger", "coffee", "bottle", "ice_cream", "apple", "cake", "book", "newspaper", "laptop", "camera", "gift", "money", "key"}
+_DESK_OK = {"plate", "tray", "donut", "hotdog", "popcorn", "soda", "watermelon", "clipboard", "envelope", "teddy", "treasure_chest", "trophy", "magnifier", "pizza", "burger", "coffee", "bottle", "ice_cream", "apple", "cake", "book", "newspaper", "laptop", "camera", "gift", "money", "key"}
 
 
 @lru_cache(maxsize=96)
@@ -431,6 +660,29 @@ def draw_prop(canvas: Image.Image, sprite: Image.Image, cx: int, cy: int, ch: di
 
 # ---------------------------------------------------------------- استنتاج الأغراض من التعليق (لو Gemini نسي يكتبها)
 _KEYWORDS: list[tuple[str, str]] = [
+    ("plate", r"طبق|الأطباق|الاطباق|وجبة|سفرة"),
+    ("tray", r"صينية|جارسون|ضيافة"),
+    ("frying_pan", r"طاسة|مقلاة|بيطبخ|يطبخ|بيقلي"),
+    ("broom", r"مقشة|بيكنس|يكنس"),
+    ("bucket", r"جردل|سطل|بيمسح"),
+    ("remote", r"ريموت|بيقلب القنوات"),
+    ("dumbbell", r"دمبل|جيم|بيتمرن|يتمرن|رياضة"),
+    ("donut", r"دونات|دوناتس"),
+    ("hotdog", r"هوت دوج|هوت دوغ|نقانق|سجق"),
+    ("popcorn", r"فشار|بوشار|سينما"),
+    ("soda", r"بيبسي|كولا|مشروب غازي|علبة مشروب|بيبسي"),
+    ("watermelon", r"بطيخ"),
+    ("magnifier", r"عدسة|يحقق|تحقيق|دليل|محقق|بيدور على"),
+    ("flashlight", r"كشاف|بطارية|لمبة يدوية|كهف"),
+    ("hammer", r"شاكوش|مطرقة|بيصلح|تصليح|نجار"),
+    ("trophy", r"كأس|كاس|بطولة|جايزة|فاز|فوز"),
+    ("balloon", r"بالون|بلونة|حفلة"),
+    ("football", r"كورة|كرة قدم|ماتش|بيلعب"),
+    ("guitar", r"جيتار|عود|بيعزف|يعزف|موسيقى"),
+    ("envelope", r"جواب|خطاب|ظرف|فاتورة|استدعاء|رسالة ورقية"),
+    ("clipboard", r"تقرير|ملف|استمارة|كشف|بيفحص|يفحص"),
+    ("teddy", r"دبدوب|لعبة|عروسة"),
+    ("treasure_chest", r"كنز|صندوق"),
     ("phone", r"تليفون|التليفون|موبايل|الموبايل|هاتف|مكالمة|بيتصل|يتصل|اتصل|بيكلم.{0,12}(?:تليفون|موبايل)|رسالة على|\bphone\b"),
     ("pizza", r"بيتزا|بيتزة"),
     ("burger", r"برجر|برغر|هامبرجر|ساندوتش|سندوتش|ساندويتش|شاورما|فطيرة"),
