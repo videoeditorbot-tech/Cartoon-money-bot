@@ -12,6 +12,7 @@ from PIL import Image, ImageChops, ImageDraw, ImageFilter
 HEAD = 0.27      # أعلى نسبة من الارتفاع = الراس (ما بيتلونش)
 HIP_LINE = 0.60  # الخصر: فوقه جسم/دراعات، تحته رجلين
 FEET = 0.06      # آخر نسبة = الجزمة (ما بتتلونش)
+MAX_H = 512      # أقصى ارتفاع لصورة الزي المتولّد تلقائياً
 
 # الأزياء المتاحة (الاسم → وصف عربي للـ AI + مواصفات التلوين)
 OUTFITS: dict[str, dict] = {
@@ -149,7 +150,7 @@ def apply_outfit(img: Image.Image, outfit: str) -> Image.Image:
     return out
 
 
-@lru_cache(maxsize=96)
+@lru_cache(maxsize=4)  # صغير عن قصد: الصور كاملة الحجم تقيلة، والـ renderer بيحتفظ بالنسخ المصغّرة
 def load_outfit_image(path_str: str, outfit: str = "") -> Image.Image:
     """بيرجّع صورة الشخصية بالزي المطلوب (للقراءة فقط: ما تعدّلش عليها)."""
     p = Path(path_str)
@@ -159,7 +160,10 @@ def load_outfit_image(path_str: str, outfit: str = "") -> Image.Image:
             return Image.open(custom).convert("RGBA")
         if outfit in OUTFITS:
             try:
-                return apply_outfit(Image.open(p).convert("RGBA"), outfit)
+                img = Image.open(p).convert("RGBA")
+                if img.height > MAX_H:  # أكبر شخصية على الشاشة ≈ 374px، فمفيش لزوم نلوّن صورة أكبر (توفير رام)
+                    img = img.resize((max(1, round(img.width * MAX_H / img.height)), MAX_H), Image.Resampling.LANCZOS)
+                return apply_outfit(img, outfit)
             except Exception:  # noqa: BLE001
                 pass
     return Image.open(p).convert("RGBA")
