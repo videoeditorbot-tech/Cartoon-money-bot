@@ -59,12 +59,33 @@ def _shade(L: Image.Image, med: int) -> tuple[Image.Image, Image.Image]:
     return lo, hl
 
 
+def _chin_row(skin: Image.Image, x0: int, x1: int, y0: int, bh: int) -> int | None:
+    """آخر صف جلد (الدقن) في منتصف الراس، عشان الهدوم والكرافتة يبدأوا تحت الوش مهما كان حجم الراس."""
+    bw = x1 - x0
+    ya, yb = y0, y0 + int(bh * 0.5)
+    if bw < 8 or yb - ya < 8:
+        return None
+    strip = skin.crop((x0 + int(bw * 0.3), ya, x1 - int(bw * 0.3), yb))
+    h = strip.height
+    rows = list(strip.resize((1, h), Image.BOX).getdata())
+    gap_max, last, gap, seen = max(2, int(bh * 0.03)), None, 0, False
+    for i, v in enumerate(rows):
+        if v > 13:  # >5% من عرض الشريط جلد
+            seen, last, gap = True, i, 0
+        elif seen:
+            gap += 1
+            if gap > gap_max:
+                break
+    return None if last is None else ya + last
+
+
 def _draw_accent(name: str, d: ImageDraw.ImageDraw, ux0: int, ux1: int, top: int, hip: int, bh: int,
                  lx0: int, lx1: int, bot: int) -> None:
     cx, uw, uh = (ux0 + ux1) // 2, max(1, ux1 - ux0), max(1, hip - top)
     if name in ("gold_tie", "red_tie"):
         fill, line = (_GOLD, _GOLD_D) if name == "gold_tie" else (_RED, _RED_D)
-        ny, tw = top + int(uh * 0.04), max(3, int(uw * 0.05))
+        tw = max(3, int(uw * 0.05))
+        ny = top + int(uh * 0.03) + int(tw * 0.6)
         d.polygon([(cx - tw, ny), (cx + tw, ny), (cx + int(tw * 1.5), ny + int(uh * 0.62)),
                    (cx, ny + int(uh * 0.78)), (cx - int(tw * 1.5), ny + int(uh * 0.62))], fill=fill, outline=line)
         d.ellipse([cx - tw, ny - int(tw * 0.6), cx + tw, ny + int(tw * 1.3)], fill=fill, outline=line)
@@ -98,20 +119,28 @@ def apply_outfit(img: Image.Image, outfit: str) -> Image.Image:
     x0, y0, x1, y1 = bbox
     bw, bh = x1 - x0, y1 - y0
     W, H = img.size
-    top, hip, bot = y0 + int(bh * HEAD), y0 + int(bh * HIP_LINE), y1 - int(bh * FEET)
+    hip, bot = y0 + int(bh * HIP_LINE), y1 - int(bh * FEET)
     solid = alpha.point(lambda p: 255 if p > 128 else 0)
+
+    # لون الجلد (ما يتلمسش)
+    h, s, v = img.convert("RGB").convert("HSV").split()
+    skin = ImageChops.multiply(
+        ImageChops.multiply(h.point(lambda p: 255 if (p <= 38 or p >= 246) else 0),
+                            s.point(lambda p: 255 if 35 <= p <= 205 else 0)),
+        v.point(lambda p: 255 if p >= 70 else 0))
+
+    # بداية الهدوم = تحت الدقن الفعلية (الراس الكبيرة في الكرتون كانت بتخلي الكرافتة تطلع على الفم)
+    top = y0 + int(bh * HEAD)
+    chin = _chin_row(skin, x0, x1, y0, bh)
+    if chin is not None:
+        top = min(max(top, chin + max(1, int(bh * 0.01))), y0 + int(bh * 0.45), hip - 4)
 
     up = Image.new("L", (W, H), 0)
     ImageDraw.Draw(up).rectangle([x0, top, x1, hip - 1], fill=255)
     lo = Image.new("L", (W, H), 0)
     ImageDraw.Draw(lo).rectangle([x0, hip, x1, bot], fill=255)
 
-    # لون الجلد (ما يتلمسش) + حافة الشخصية (خط الرسم الخارجي)
-    h, s, v = img.convert("RGB").convert("HSV").split()
-    skin = ImageChops.multiply(
-        ImageChops.multiply(h.point(lambda p: 255 if (p <= 38 or p >= 246) else 0),
-                            s.point(lambda p: 255 if 35 <= p <= 205 else 0)),
-        v.point(lambda p: 255 if p >= 70 else 0))
+    # حافة الشخصية (خط الرسم الخارجي)
     k = 2 * max(1, bh // 220) + 1
     edge = ImageChops.subtract(solid, solid.filter(ImageFilter.MinFilter(k)))
     paint = ImageChops.subtract(solid, ImageChops.lighter(skin, edge))
