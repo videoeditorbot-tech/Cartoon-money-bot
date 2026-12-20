@@ -368,6 +368,48 @@ def _counter(d, W, H, active, ph):
     d.rectangle([W * 0.2, H * 0.28, W * 0.34, H * 0.42], fill=(236, 190, 90, 255), outline=OUT, width=S)
 
 
+def _gold_ingot(d, x, y, w, h):
+    top = h * 0.34
+    d.polygon([(x + w * 0.18, y), (x + w, y), (x + w * 0.86, y + top), (x, y + top)], fill=(255, 232, 140, 255), outline=OUT)
+    d.polygon([(x + w, y), (x + w, y + h * 0.66), (x + w * 0.86, y + h), (x + w * 0.86, y + top)], fill=(176, 126, 30, 255), outline=OUT)
+    d.rectangle([x, y + top, x + w * 0.86, y + h], fill=(240, 188, 52, 255), outline=OUT, width=max(S, int(h * 0.04)))
+    d.polygon([(x + w * 0.06, y + top + h * 0.05), (x + w * 0.2, y + top + h * 0.05), (x + w * 0.1, y + h * 0.9), (x + w * 0.0, y + h * 0.9)], fill=(255, 244, 190, 110))
+
+
+def _star(d, cx, cy, r, col):
+    d.polygon([(cx, cy - r), (cx + r * 0.25, cy - r * 0.25), (cx + r, cy), (cx + r * 0.25, cy + r * 0.25), (cx, cy + r),
+               (cx - r * 0.25, cy + r * 0.25), (cx - r, cy), (cx - r * 0.25, cy - r * 0.25)], fill=col)
+
+
+def _gold_pile(d, W, H, active, ph):
+    bw, bh = W * 0.3, H * 0.22
+    rows = [(3, 0.77), (2, 0.55), (1, 0.33)]
+    for n, y in rows:
+        x0 = W * 0.5 - n * bw * 0.5 - (n - 1) * W * 0.01
+        for k in range(n):
+            _gold_ingot(d, x0 + k * (bw + W * 0.01), H * y, bw, bh)
+    if active:
+        for k, (x, y) in enumerate(((0.2, 0.55), (0.78, 0.45), (0.5, 0.2), (0.34, 0.8), (0.7, 0.8))):
+            r = H * (0.03 + 0.05 * abs(math.sin((ph + k * 0.2) * math.pi)))
+            _star(d, W * x, H * y, r, (255, 255, 235, 255))
+
+
+def _cash_pile(d, W, H, active, ph):
+    from engine.props import _BILL_COLORS, _font
+    cols = [_BILL_COLORS[v][0] for v in (100, 50, 200, 20, 10)]
+    for si, (cx, n) in enumerate(((0.24, 3), (0.52, 5), (0.8, 2))):
+        bw, bh = W * 0.24, H * 0.13
+        for k in range(n):
+            y = H * 0.98 - (k + 1) * bh
+            c = cols[(si + k) % 5]
+            d.rounded_rectangle([W * cx - bw / 2, y, W * cx + bw / 2, y + bh], int(bh * 0.2), fill=c + (255,), outline=OUT, width=S)
+            d.rectangle([W * cx - bw * 0.12, y, W * cx + bw * 0.12, y + bh], fill=(250, 244, 226, 255), outline=OUT, width=1)
+            d.text((W * cx, y + bh * 0.52), "FS", font=_font(int(bh * 0.42)), fill=(80, 60, 40, 255), anchor="mm")
+    if active:
+        for k, (x, y) in enumerate(((0.24, 0.4), (0.52, 0.12), (0.8, 0.5), (0.4, 0.3))):
+            _star(d, W * x, H * y, H * (0.03 + 0.045 * abs(math.sin((ph + k * 0.25) * math.pi))), (255, 255, 235, 255))
+
+
 # الاسم: وصف للـ AI، الارتفاع كنسبة من طول الشخصية، عرض/ارتفاع، دالة الرسم، animated=بتتحرك لما تكون active
 OBJECTS: dict[str, dict] = {
     "fridge": {"hint": "تلاجة (مطبخ، أكل، فتح التلاجة)", "h": 1.12, "ar": 0.5, "draw": _fridge, "anim": False},
@@ -391,6 +433,8 @@ OBJECTS: dict[str, dict] = {
     "piano": {"hint": "بيانو (موسيقى)", "h": 0.78, "ar": 1.7, "draw": _piano, "anim": True},
     "bench": {"hint": "دكة/مقعد حديقة (جلوس بره)", "h": 0.42, "ar": 2.3, "draw": _bench, "anim": False},
     "fireplace": {"hint": "مدفأة حطب (شتا، دفا)", "h": 0.9, "ar": 1.25, "draw": _fireplace, "anim": True},
+    "gold_pile": {"hint": "كومة سبائك دهب (ثروة، كنز، سرقة دهب)", "h": 0.5, "ar": 1.5, "draw": _gold_pile, "anim": True},
+    "cash_pile": {"hint": "أكوام فلوس ورق (ملايين، رشوة، ثروة)", "h": 0.5, "ar": 1.45, "draw": _cash_pile, "anim": True},
     "counter": {"hint": "كاونتر بيع بكاشير (محل، دفع)", "h": 0.62, "ar": 1.5, "draw": _counter, "anim": False},
 }
 OBJECT_NAMES = list(OBJECTS)
@@ -451,6 +495,8 @@ def draw_objects(canvas: Image.Image, objects: list[dict], char_fracs: list[floa
 
 # ---- استنتاج الأغراض من التعليق لو Gemini نسي
 _KW: list[tuple[str, str]] = [
+    ("gold_pile", r"سبائك|كومة (?:ال)?(?:دهب|ذهب)|خزنة (?:ال)?(?:دهب|ذهب)"),
+    ("cash_pile", r"كومة (?:ال)?فلوس|ملايين|مليون|فلوس كتير|حزم (?:ال)?فلوس"),
     ("dishwasher", r"غسالة (?:ال)?(?:أطباق|اطباق|صحون)|غسالة الصحون"),
     ("washing_machine", r"غسالة|غسّالة"),
     ("fridge", r"ثلاجة|تلاجة|الفريزر"),
