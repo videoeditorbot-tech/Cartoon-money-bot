@@ -670,6 +670,17 @@ def _sleeve_color(sprite: Image.Image, geom: dict) -> tuple:
                 continue
             key = (r // 24, g // 24, b // 24)
             cnt.setdefault(key, []).append((r, g, b))
+    if not cnt:  # زي غامق جداً (أسود/كحلي): نعيد المسح من غير حد الغموق عشان الكم يطلع بنفس لون الجذع مش رمادي
+        for fx in (-0.14, -0.07, 0.07, 0.14):
+            for k in range(6):
+                x = int((mx + fx * u) * sw)
+                y = int((my + (hy - my) * (0.25 + 0.1 * k)) * sh)
+                if not (0 <= x < sw and 0 <= y < sh):
+                    continue
+                r, g, b, a = sprite.getpixel((x, y))
+                if a < 200 or abs(r - skin[0]) + abs(g - skin[1]) + abs(b - skin[2]) < 70:
+                    continue
+                cnt.setdefault((r // 24, g // 24, b // 24), []).append((r, g, b))
     if not cnt:
         return (120, 120, 130)
     best = max(cnt.values(), key=len)
@@ -678,6 +689,11 @@ def _sleeve_color(sprite: Image.Image, geom: dict) -> tuple:
 
 def mode_is_umb(spec) -> bool:
     return spec["mode"] == "umbrella"
+
+
+_MOUTH_ANCHOR = {  # أي نقطة من الغرض (نسبة من ارتفاعه) تلمس البق
+    "coffee": 0.22, "bottle": 0.08, "soda": 0.1, "ice_cream": 0.2, "popcorn": 0.3,
+}
 
 
 def draw_prop(canvas: Image.Image, sprite: Image.Image, cx: int, cy: int, ch: dict, geom: dict, t: float,
@@ -735,7 +751,10 @@ def draw_prop(canvas: Image.Image, sprite: Image.Image, cx: int, cy: int, ch: di
     elif mode == "eat" and not moving:
         low = (face_x + u * 0.16, desk_top - ih * 0.2) if on_desk else (hand[0] - u * 0.1, hand[1] - u * 0.07)
         k = _eat_phase(t)
-        high = (face_x + u * 0.12, mouth[1] + u * 0.07)
+        # الغرض يوصل للبق فعلاً: المشروبات حافتها (فوق) عند البق، والأكل منتصفه عند البق (مش جنب الوش)
+        ay = _MOUTH_ANCHOR.get(name, 0.45) * ih
+        my_eat = mouth[1] + max(0.0, geom.get("chin", 0.33) - 0.4) * 0.45 * sh  # شخصيات الراس الكبير (kid_*): البق أوطى من التقدير
+        high = (face_x + u * 0.04, my_eat + gy - ay)
         pos = _lerp(low, high, k)
         if on_desk and k < 0.05:  # على المكتب: الغرض بس من غير دراع وهو مرتاح
             px, py = int(low[0] - gx), int(low[1] - gy + ih * 0.2)
