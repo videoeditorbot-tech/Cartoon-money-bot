@@ -16,7 +16,7 @@ def is_humanoid(name: str) -> bool:
     return not name.startswith(NON_HUMAN)
 
 
-@lru_cache(maxsize=64)
+@lru_cache(maxsize=16)
 def make_sit_sprite(path_str: str, outfit: str = "") -> Image.Image:
     """نفس الـ canvas بالظبط (نفس الارتفاع) عشان مقياس الرسم ما يتغيرش: الجزء العلوي ثابت والرجلين مضغوطتين."""
     img = outfits.load_outfit_image(path_str, outfit)
